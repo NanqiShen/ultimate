@@ -165,4 +165,24 @@ with open(out_dir / "counts_raw.tsv", "w", encoding="utf-8", newline="") as hand
 print(f"[upstream_bulk] wrote counts_raw.tsv ({len(feature_order)}, {len(samples)})")
 PY
 
+if [[ -n "${TX2GENE:-${GTF:-}}" ]]; then
+  TX_OUT="$OUT_DIR/gene_counts"
+  mkdir -p "$TX_OUT"
+  BIO_R_RSCRIPT="${ULTIMATE_BIO_R_ENV:-$ENV_ROOT/ultimate-bio-r}/bin/Rscript"
+  TX_SCRIPT="$PROJECT_ROOT/scripts/R/salmon_tximport.R"
+  if [[ -x "$BIO_R_RSCRIPT" && -f "$TX_SCRIPT" ]]; then
+    tx_args=(--quant-files "$OUT_DIR/tables/quant_files.txt" --output-dir "$TX_OUT")
+    if [[ -n "${TX2GENE:-}" && -f "$TX2GENE" ]]; then
+      tx_args+=(--tx2gene "$TX2GENE")
+    elif [[ -n "${GTF:-}" && -f "$GTF" ]]; then
+      tx_args+=(--gtf "$GTF")
+    fi
+    if [[ ${#tx_args[@]} -ge 6 ]]; then
+      echo "[upstream_bulk] running salmon tximport -> $TX_OUT"
+      "$BIO_R_RSCRIPT" "$TX_SCRIPT" "${tx_args[@]}" > "$OUT_DIR/logs/tximport.log" 2>&1 \
+        || echo "[upstream_bulk] tximport warning: inspect $OUT_DIR/logs/tximport.log" >&2
+    fi
+  fi
+fi
+
 echo "[upstream_bulk] done: $OUT_DIR/counts_raw.tsv"

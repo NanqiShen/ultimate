@@ -42,7 +42,21 @@ fi
 INPUT_H5AD="${ULTIMATE_TUMOR_SC_INPUT:-$PROJECT_ROOT/validations/slurm_scrna_nsclc_lambrechts/objects/nsclc_scrna_validated.h5ad}"
 RAW_INPUT_H5AD="${ULTIMATE_TUMOR_SC_RAW_INPUT:-${ULTIMATE_EXTERNAL_ROOT:-$PROJECT_ROOT/external}/nsclc_virtual_sc/02_processed_scRNA/Lambrechts_all_harmonized.h5ad}"
 OUT_DIR="${ULTIMATE_TUMOR_SC_OUT:-$PROJECT_ROOT/validations/slurm_tumor_sc_nsclc}"
-RSCRIPT="${ULTIMATE_TUMOR_SC_RSCRIPT:-$PROJECT_ROOT/.conda/envs/ultimate-scrna-r/bin/Rscript}"
+RSCRIPT="${ULTIMATE_TUMOR_SC_RSCRIPT:-}"
+if [[ -z "$RSCRIPT" ]]; then
+  ENV_ROOT="${ULTIMATE_ENV_ROOT:-$RUNTIME_ROOT/envs}"
+  for candidate in \
+    "$ENV_ROOT/ultimate-scrna-r/bin/Rscript" \
+    "$PROJECT_ROOT/.conda/envs/ultimate-scrna-r/bin/Rscript" \
+    "$ENV_ROOT/ultimate-bio-r/bin/Rscript"
+  do
+    if [[ -x "$candidate" ]]; then
+      RSCRIPT="$candidate"
+      break
+    fi
+  done
+fi
+RSCRIPT="${RSCRIPT:-$RUNTIME_ROOT/envs/ultimate-scrna-r/bin/Rscript}"
 RUN_COPYKAT="${ULTIMATE_TUMOR_SC_RUN_COPYKAT:-1}"
 RUN_INFERCNV="${ULTIMATE_TUMOR_SC_RUN_INFERCNV:-1}"
 APPROVE_FULL_CNV="${ULTIMATE_TUMOR_SC_APPROVE_FULL_CNV:-0}"
@@ -115,6 +129,9 @@ fi
   --rscript "$RSCRIPT" \
   --copykat-max-cells "$COPYKAT_MAX_CELLS" \
   --copykat-max-genes "$COPYKAT_MAX_GENES" \
+  --infercnv-max-cells "${ULTIMATE_TUMOR_SC_INFERCNV_MAX_CELLS:-$COPYKAT_MAX_CELLS}" \
+  --infercnv-max-genes "${ULTIMATE_TUMOR_SC_INFERCNV_MAX_GENES:-$COPYKAT_MAX_GENES}" \
+  --ncores "${SLURM_CPUS_PER_TASK:-1}" \
   "${COPYKAT_ARG[@]}" \
   "${INFERCNV_ARG[@]}" \
   "${APPROVAL_ARG[@]}" \

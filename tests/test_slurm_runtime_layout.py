@@ -117,7 +117,7 @@ def test_setup_envs_script_uses_micromamba_only():
     text = (SLURM_DIR / "xielab_setup_runtime_envs.sbatch").read_text(encoding="utf-8")
     assert "micromamba/bin/micromamba" in text
     assert "MAMBA_ROOT_PREFIX" in text
-    for key in ("xielab.core.yml", "xielab.scrna.py.yml", "xielab.bio.r.yml"):
+    for key in ("xielab.core.yml", "xielab.scrna.py.yml", "xielab.bio.r.yml", "xielab.scrna.r.yml"):
         assert key in text
 
 
@@ -127,6 +127,7 @@ def test_setup_envs_script_uses_micromamba_only():
         ("xielab.core.yml", "ultimate-core"),
         ("xielab.scrna.py.yml", "ultimate-scrna"),
         ("xielab.bio.r.yml", "ultimate-bio-r"),
+        ("xielab.scrna.r.yml", "ultimate-scrna-r"),
     ],
 )
 def test_runtime_env_definitions(filename: str, expected_name: str):

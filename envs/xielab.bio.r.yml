@@ -17,6 +17,7 @@ dependencies:
   - bioconductor-limma
   - bioconductor-deseq2
   - bioconductor-edger
+  - bioconductor-tximport
   - bioconductor-clusterprofiler
   - bioconductor-fgsea
   - bioconductor-org.hs.eg.db

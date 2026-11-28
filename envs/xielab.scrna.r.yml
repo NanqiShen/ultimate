@@ -1,0 +1,25 @@
+name: ultimate-scrna-r
+channels:
+  - conda-forge
+  - bioconda
+dependencies:
+  - r-base=4.4
+  - r-jsonlite
+  - r-matrix
+  - r-matrixstats
+  - r-ggplot2
+  - r-data.table
+  - r-dlm
+  - r-mcmcpack
+  - r-igraph
+  - r-foreach
+  - r-doparallel
+  - r-kernlab
+  - r-transport
+  - r-mixtools
+  - r-curl
+  - r-remotes
+  - r-survival
+  - bioconductor-infercnv
+  - bioconductor-org.hs.eg.db
+  - bioconductor-org.mm.eg.db

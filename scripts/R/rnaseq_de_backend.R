@@ -77,19 +77,26 @@ plot_heatmap <- function(log_matrix, results, path) {
           margins = c(8, 8), main = "Top DE genes")
 }
 
-run_deseq2 <- function(counts, samples, condition_column, control, case) {
+run_deseq2 <- function(counts, samples, condition_column, control, case, txi = NULL) {
   suppressPackageStartupMessages(library(DESeq2))
   condition <- factor(samples[[condition_column]], levels = c(control, case))
   coldata <- data.frame(row.names = samples$sample_id, condition = condition)
-  dds <- DESeqDataSetFromMatrix(countData = round(counts), colData = coldata, design = ~ condition)
+  if (!is.null(txi)) {
+    dds <- DESeqDataSetFromTximport(txi, colData = coldata, design = ~ condition)
+  } else {
+    dds <- DESeqDataSetFromMatrix(countData = round(counts), colData = coldata, design = ~ condition)
+  }
   keep <- rowSums(counts(dds)) >= 10
   dds <- dds[keep, ]
   dds <- DESeq(dds, quiet = TRUE)
   res <- as.data.frame(results(dds, contrast = c("condition", case, control)))
   res$feature_id <- rownames(res)
   res <- res[, c("feature_id", setdiff(colnames(res), "feature_id"))]
-  vsd <- vst(dds, blind = TRUE)
-  list(method = "DESeq2", results = res, log_matrix = assay(vsd), object = dds)
+  vsd <- tryCatch(
+    vst(dds, blind = TRUE),
+    error = function(e) varianceStabilizingTransformation(dds, blind = TRUE)
+  )
+  list(method = if (is.null(txi)) "DESeq2" else "DESeq2_tximport", results = res, log_matrix = assay(vsd), object = dds)
 }
 
 run_edger <- function(counts, samples, condition_column, control, case) {
@@ -115,6 +122,7 @@ run_edger <- function(counts, samples, condition_column, control, case) {
 args <- parse_args(commandArgs(trailingOnly = TRUE))
 counts_path <- required_arg(args, "counts")
 samples_path <- required_arg(args, "samples")
+tximport_rds <- args[["tximport-rds"]]
 tables_dir <- required_arg(args, "tables-dir")
 figures_dir <- required_arg(args, "figures-dir")
 objects_dir <- required_arg(args, "objects-dir")
@@ -144,12 +152,27 @@ if (!condition_column %in% names(samples)) {
   stop(sprintf("samplesheet_missing_column:%s", condition_column))
 }
 samples$sample_id <- as.character(samples$sample_id)
-matched <- intersect(samples$sample_id, colnames(counts))
+
+txi_obj <- NULL
+if (!is.null(tximport_rds) && nzchar(tximport_rds) && file.exists(tximport_rds)) {
+  txi_obj <- readRDS(tximport_rds)
+  txi_samples <- colnames(txi_obj$counts)
+  matched <- intersect(samples$sample_id, txi_samples)
+} else {
+  matched <- intersect(samples$sample_id, colnames(counts))
+}
 if (length(matched) < 4) {
   stop(sprintf("too_few_matched_samples:%s", length(matched)))
 }
 samples <- samples[match(matched, samples$sample_id), , drop = FALSE]
-counts <- counts[, matched, drop = FALSE]
+if (!is.null(txi_obj)) {
+  txi_obj$abundance <- txi_obj$abundance[, matched, drop = FALSE]
+  txi_obj$counts <- txi_obj$counts[, matched, drop = FALSE]
+  txi_obj$length <- txi_obj$length[, matched, drop = FALSE]
+  counts <- round(txi_obj$counts)
+} else {
+  counts <- counts[, matched, drop = FALSE]
+}
 groups <- table(as.character(samples[[condition_column]]))
 if (is.na(groups[[control]]) || groups[[control]] < 2 || is.na(groups[[case]]) || groups[[case]] < 2) {
   stop(sprintf("insufficient_biological_replicates:%s=%s,%s=%s", control, groups[[control]], case, groups[[case]]))
@@ -158,7 +181,7 @@ if (is.na(groups[[control]]) || groups[[control]] < 2 || is.na(groups[[case]]) |
 backend <- NULL
 method <- NA_character_
 if (requireNamespace("DESeq2", quietly = TRUE)) {
-  backend <- run_deseq2(counts, samples, condition_column, control, case)
+  backend <- run_deseq2(counts, samples, condition_column, control, case, txi = txi_obj)
   method <- backend$method
 } else if (requireNamespace("edgeR", quietly = TRUE)) {
   backend <- run_edger(counts, samples, condition_column, control, case)

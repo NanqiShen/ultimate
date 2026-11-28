@@ -915,5 +915,45 @@ def annotate_scrna_celltypist_command(
     click.echo(json.dumps(manifest, indent=2, ensure_ascii=False))
 
 
+@main.command("tximport-salmon")
+@click.option("--output-dir", type=click.Path(path_type=Path), required=True, help="Output directory for gene-level counts and tximport_object.rds.")
+@click.option("--quant-dir", type=click.Path(path_type=Path, exists=True, file_okay=False), default=None, help="Directory containing <sample>/quant.sf outputs.")
+@click.option("--quant-files", type=click.Path(path_type=Path, exists=True, dir_okay=False), default=None, help="Two-column TSV (sample_id, quant.sf path).")
+@click.option("--tx2gene", type=click.Path(path_type=Path, exists=True, dir_okay=False), default=None, help="Two-column transcript-to-gene TSV.")
+@click.option("--gtf", type=click.Path(path_type=Path, exists=True, dir_okay=False), default=None, help="GTF/GTF.GZ used to derive transcript-to-gene mapping when tx2gene is omitted.")
+@click.option("--counts-from-abundance", type=click.Choice(["no", "scaledTPM", "lengthScaledTPM", "dtuScaledTPM"]), default="no", show_default=True)
+@click.option("--prefer-symbol/--use-gene-id", default=True, show_default=True, help="Prefer GTF gene_name symbols over gene_id when aggregating.")
+@click.option("--rscript", type=click.Path(path_type=Path, exists=True, dir_okay=False), default=None)
+@click.option("--analysis-level", type=click.Choice(["demo_result", "smoke_backend", "validated_backend"]), default="validated_backend", show_default=True)
+def tximport_salmon_command(
+    output_dir: Path,
+    quant_dir: Path | None,
+    quant_files: Path | None,
+    tx2gene: Path | None,
+    gtf: Path | None,
+    counts_from_abundance: str,
+    prefer_symbol: bool,
+    rscript: Path | None,
+    analysis_level: str,
+) -> None:
+    """Aggregate Salmon transcript quant.sf files to gene-level counts with R tximport."""
+    from ultimate.tximport_backend import run_salmon_tximport
+
+    manifest = run_salmon_tximport(
+        output_dir=output_dir,
+        quant_dir=quant_dir,
+        quant_files=quant_files,
+        tx2gene=tx2gene,
+        gtf=gtf,
+        counts_from_abundance=counts_from_abundance,
+        prefer_symbol=prefer_symbol,
+        rscript=rscript,
+        analysis_level=analysis_level,
+    )
+    click.echo(json.dumps(manifest, indent=2, ensure_ascii=False))
+    if manifest.get("status") != "ready":
+        raise SystemExit(1)
+
+
 if __name__ == "__main__":
     main()
