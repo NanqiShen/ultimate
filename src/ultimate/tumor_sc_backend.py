@@ -40,11 +40,14 @@ def has_tumor_sc_backend_config(config: dict[str, Any]) -> bool:
     keys = {
         "input_h5ad",
         "input_path",
+        "count_matrix",
         "metadata_table",
         "cell_metadata",
         "cnv_result",
         "copykat_result",
         "infercnv_result",
+        "run_copykat",
+        "run_infercnv",
     }
     return any(module_cfg.get(key) for key in keys) or any(raw_cfg.get(key) for key in keys)
 
@@ -117,6 +120,19 @@ def run_tumor_sc_backend(*, config: dict[str, Any], output_dir: Path, samples: p
             )
             backend_execution_rows.append(copykat_row)
             artifacts["tables"].update(copykat_artifacts)
+            infercnv_row, infercnv_artifacts = _run_infercnv_backend(
+                config=config,
+                data=data,
+                tables_dir=tables_dir,
+                figures_dir=figures_dir,
+                objects_dir=objects_dir,
+                logs_dir=logs_dir,
+                analysis_level=str(level_fields.get("analysis_level") or "smoke_backend"),
+            )
+            backend_execution_rows.append(infercnv_row)
+            for key, value in infercnv_artifacts.items():
+                target = "figures" if key == "infercnv_heatmap" else "tables"
+                artifacts[target][key] = value
             artifacts["figures"].update(_write_tumor_figures(tables_dir=tables_dir, figures_dir=figures_dir))
             artifacts["objects"].update(_write_tumor_object(objects_dir=objects_dir, data=data, input_ref=str(input_ref or "")))
             n_cells = int(data["cells"].shape[0])
@@ -153,6 +169,7 @@ def run_tumor_sc_backend(*, config: dict[str, Any], output_dir: Path, samples: p
         "artifacts": artifacts,
         "backend_execution_rows": backend_execution_rows,
         "copykat_status": next((r.get("status") for r in backend_execution_rows if r.get("backend_id") == COPYKAT_BACKEND_ID), "not_requested"),
+        "infercnv_status": next((r.get("status") for r in backend_execution_rows if r.get("backend_id") == INFERCNV_BACKEND_ID), "not_requested"),
         "warnings": warnings,
         "limitations": list(known_limitations(module_name)),
         "handoff": handoff_plan(module_name),
@@ -253,12 +270,188 @@ def _read_tumor_input(config: dict[str, Any]) -> dict[str, Any]:
     malignant = _malignant_candidates(cells)
     cells = cells.merge(malignant[["cell_id", "malignant_candidate", "tumor_candidate_score"]], on="cell_id", how="left")
     cnv = _cnv_summary(cells, config)
-    return {
+    data: dict[str, Any] = {
         "cells": cells,
         "malignant": malignant,
         "cnv": cnv,
         "read_summary": read_summary,
     }
+    if _copykat_enabled(config, module_cfg) or _infercnv_enabled(config, module_cfg) or module_cfg.get("input_matrix") or module_cfg.get("count_matrix"):
+        matrix, gene_order, matrix_note = _load_cnv_count_matrix(config, input_ref=input_ref, cells=cells)
+        if matrix is not None:
+            data["matrix"] = matrix
+        if gene_order is not None:
+            data["gene_order"] = gene_order
+        read_summary["cnv_matrix_note"] = matrix_note
+    return data
+
+
+def _load_cnv_count_matrix(
+    config: dict[str, Any],
+    *,
+    input_ref: Path,
+    cells: pd.DataFrame,
+) -> tuple[pd.DataFrame | None, pd.DataFrame | None, str]:
+    module_cfg = _module_cfg(config)
+    base = Path(str(config.get("_config_path") or ".")).resolve().parent
+    max_cells = int(module_cfg.get("cnv_max_cells", module_cfg.get("copykat_max_cells", 500)))
+    max_genes = int(module_cfg.get("cnv_max_genes", module_cfg.get("copykat_max_genes", 20000)))
+    explicit_matrix = module_cfg.get("input_matrix") or module_cfg.get("count_matrix")
+    explicit_gene_order = module_cfg.get("gene_order")
+    gene_order: pd.DataFrame | None = None
+    if explicit_gene_order:
+        go_path = _resolve_path(base, explicit_gene_order)
+        if go_path.is_file():
+            gene_order = _read_gene_order_tsv(go_path)
+    if explicit_matrix:
+        mat_path = _resolve_path(base, explicit_matrix)
+        if mat_path.is_file():
+            sep = "," if mat_path.suffix.lower() == ".csv" else "\t"
+            frame = pd.read_csv(mat_path, sep=sep, index_col=0)
+            is_raw_placeholder = (
+                {"status", "note"}.issubset(frame.columns)
+                and "raw_qc_disabled" in set(frame["status"].astype(str))
+            )
+            if not is_raw_placeholder:
+                keep_cols = [c for c in cells["cell_id"].astype(str) if c in frame.columns]
+                if not keep_cols:
+                    keep_cols = list(frame.columns[:max_cells])
+                else:
+                    keep_cols = keep_cols[:max_cells]
+                sub = frame.loc[:, keep_cols]
+                if sub.shape[0] > max_genes:
+                    totals = sub.apply(pd.to_numeric, errors="coerce").fillna(0.0).sum(axis=1)
+                    sub = sub.loc[totals.sort_values(ascending=False).index[:max_genes]]
+                return sub, gene_order, "loaded_from_input_matrix"
+    if input_ref.suffix.lower() != ".h5ad":
+        return None, gene_order, "no_count_matrix_for_metadata_table"
+    return _read_h5ad_count_subset(input_ref, cell_ids=cells["cell_id"].astype(str).tolist(), max_cells=max_cells, max_genes=max_genes, existing_gene_order=gene_order)
+
+
+def _read_gene_order_tsv(path: Path) -> pd.DataFrame | None:
+    frame = pd.read_csv(path, sep="\t", header=None)
+    if frame.shape[1] < 4:
+        return None
+    frame = frame.iloc[:, :4].copy()
+    frame.columns = ["gene", "chromosome", "start", "end"]
+    if str(frame.iloc[0]["gene"]).lower() in {"gene", "gene_id", "feature_id"}:
+        frame = frame.iloc[1:].reset_index(drop=True)
+    return frame
+
+
+def _h5_group_matrix(group_or_ds) -> Any:
+    if not hasattr(group_or_ds, "keys"):
+        return group_or_ds[()]
+    if all(k in group_or_ds for k in ("data", "indices", "indptr")):
+        from scipy import sparse
+
+        shape = tuple(int(v) for v in group_or_ds.attrs.get("shape", (0, 0)))
+        enc = group_or_ds.attrs.get("encoding-type", "")
+        if isinstance(enc, bytes):
+            enc = enc.decode("utf-8", errors="ignore")
+        if "csc" in str(enc):
+            return sparse.csc_matrix((group_or_ds["data"][:], group_or_ds["indices"][:], group_or_ds["indptr"][:]), shape=shape).tocsr()
+        return sparse.csr_matrix((group_or_ds["data"][:], group_or_ds["indices"][:], group_or_ds["indptr"][:]), shape=shape)
+    return None
+
+
+def _to_dense_numpy(sub: Any) -> np.ndarray:
+    if hasattr(sub, "toarray"):
+        return np.asarray(sub.toarray())
+    return np.asarray(sub)
+
+
+def _read_h5ad_count_subset(
+    path: Path,
+    *,
+    cell_ids: list[str],
+    max_cells: int,
+    max_genes: int,
+    existing_gene_order: pd.DataFrame | None = None,
+) -> tuple[pd.DataFrame | None, pd.DataFrame | None, str]:
+    try:
+        import h5py
+    except ModuleNotFoundError:
+        return None, existing_gene_order, "h5py_missing"
+
+    with h5py.File(path, "r") as handle:
+        obs_ids = _h5_index_column(handle["obs"], "_index", "index", "cell_barcode", "barcode") or []
+        id_to_idx = {str(cid): idx for idx, cid in enumerate(obs_ids)}
+        selected_pairs = [(cid, id_to_idx[cid]) for cid in cell_ids if cid in id_to_idx][:max_cells]
+        if not selected_pairs:
+            selected_pairs = [(str(cid), idx) for idx, cid in enumerate(obs_ids[:max_cells])]
+        if not selected_pairs:
+            return None, existing_gene_order, "h5ad_no_cells"
+        row_idx = [idx for _cid, idx in selected_pairs]
+        col_names = [cid for cid, _idx in selected_pairs]
+
+        candidates: list[tuple[str, Any, Any]] = []
+        if "layers" in handle:
+            for layer_key in ("counts", "raw_counts", "umi", "UMI"):
+                if layer_key in handle["layers"]:
+                    candidates.append((f"layer:{layer_key}", handle["layers"][layer_key], handle["var"]))
+        if "raw" in handle and "X" in handle["raw"] and "var" in handle["raw"]:
+            candidates.append(("raw.X", handle["raw"]["X"], handle["raw"]["var"]))
+        if "X" in handle:
+            candidates.append(("X", handle["X"], handle["var"]))
+
+        chosen_arr = None
+        chosen_var = None
+        chosen_note = "no_matrix_in_h5ad"
+        fallback_arr = None
+        fallback_var = None
+        for label, obj, var_grp in candidates:
+            try:
+                mat = _h5_group_matrix(obj)
+            except ModuleNotFoundError:
+                return None, existing_gene_order, "scipy_missing_for_sparse_h5ad"
+            if mat is None:
+                continue
+            sub = mat[row_idx, :]
+            dense_sub = _to_dense_numpy(sub)
+            vals = dense_sub.astype(float)
+            finite = vals[np.isfinite(vals)]
+            is_int = bool(finite.size and np.nanmin(finite) >= 0 and np.allclose(vals, np.rint(vals), atol=1e-8) and float(vals.sum()) > 0)
+            if is_int:
+                chosen_arr = np.rint(vals).astype(np.int64)
+                chosen_var = var_grp
+                chosen_note = f"h5ad_{label}"
+                break
+            if fallback_arr is None:
+                fallback_arr = vals
+                fallback_var = var_grp
+                chosen_note = f"h5ad_noninteger_{label}"
+
+        if chosen_arr is None:
+            if fallback_arr is None:
+                return None, existing_gene_order, chosen_note
+            chosen_arr = fallback_arr
+            chosen_var = fallback_var
+
+        var_names = _h5_index_column(chosen_var, "_index", "index", "gene", "gene_name", "gene_symbol", "gene_id", "feature_name", "feature_id") or [f"gene_{i}" for i in range(chosen_arr.shape[1])]
+        if existing_gene_order is None:
+            chr_col = _first_present_column(chosen_var, "Chromosome.Name", "chromosome", "chr")
+            start_col = _first_present_column(chosen_var, "Gene.Start..bp.", "start")
+            end_col = _first_present_column(chosen_var, "Gene.End..bp.", "end")
+            if chr_col and start_col and end_col:
+                existing_gene_order = pd.DataFrame({
+                    "gene": [str(g) for g in var_names],
+                    "chromosome": [str(c) for c in chr_col],
+                    "start": pd.to_numeric(pd.Series(start_col), errors="coerce").fillna(0).astype(int),
+                    "end": pd.to_numeric(pd.Series(end_col), errors="coerce").fillna(0).astype(int),
+                })
+
+        if chosen_arr.shape[1] > max_genes:
+            detected = (chosen_arr > 0).sum(axis=0)
+            totals = chosen_arr.sum(axis=0)
+            order = np.lexsort((-totals, -detected))
+            gene_idx = np.sort(order[:max_genes])
+            chosen_arr = chosen_arr[:, gene_idx]
+            var_names = [var_names[i] for i in gene_idx]
+
+        frame = pd.DataFrame(chosen_arr.T, index=[str(g) for g in var_names], columns=col_names)
+        frame = frame.groupby(frame.index, sort=False).sum()
+        return frame, existing_gene_order, chosen_note
 
 
 def _read_metadata_table(path: Path, *, max_cells: int) -> pd.DataFrame:
@@ -284,7 +477,7 @@ def _read_h5ad_obs(path: Path, *, max_cells: int) -> tuple[pd.DataFrame, dict[st
             if values is not None and len(values) == n_obs:
                 columns[key] = values
         if "cell_id" not in columns:
-            index_values = _first_present_column(obs, "_index", "index", "cell_barcode", "barcode")
+            index_values = _h5_index_column(obs, "_index", "index", "cell_barcode", "barcode")
             columns["cell_id"] = index_values or [f"cell_{idx:06d}" for idx in range(n_obs)]
     frame = pd.DataFrame(columns)
     if frame.shape[0] > max_cells:
@@ -293,7 +486,9 @@ def _read_h5ad_obs(path: Path, *, max_cells: int) -> tuple[pd.DataFrame, dict[st
 
 
 def _h5_obs_length(obs) -> int:
-    for key in ("_index", "index", "cell_barcode"):
+    index_key = _decode(obs.attrs.get("_index")) if hasattr(obs, "attrs") and "_index" in obs.attrs else None
+    keys = ([str(index_key)] if index_key else []) + ["_index", "index", "cell_barcode"]
+    for key in keys:
         if key in obs:
             obj = obs[key]
             if hasattr(obj, "keys") and "codes" in obj:
@@ -306,6 +501,18 @@ def _h5_obs_length(obs) -> int:
         if not hasattr(obj, "keys"):
             return len(obj)
     return 0
+
+
+def _h5_index_column(group, *fallback_keys: str) -> list[str] | None:
+    keys: list[str] = []
+    if hasattr(group, "attrs") and "_index" in group.attrs:
+        attr_key = _decode(group.attrs.get("_index"))
+        if attr_key:
+            keys.append(str(attr_key))
+    for key in fallback_keys:
+        if key not in keys:
+            keys.append(key)
+    return _first_present_column(group, *keys)
 
 
 def _first_present_column(obs, *keys: str) -> list[str] | None:
@@ -609,30 +816,44 @@ def _read_table(path: Path | None) -> pd.DataFrame:
 
 COPYKAT_BACKEND_ID = "scrna.tumor.copykat"
 COPYKAT_WARNING = "CopyKAT 拷贝数推断基于表达矩阵的结构性 CNV 信号，属于计算推断证据，不能替代 FISH/病理等实验确认。"
+INFERCNV_BACKEND_ID = "scrna.tumor.infercnv"
+INFERCNV_WARNING = "inferCNV 是基于基因染色体排序与平滑表达计算的相对 CNV 推断，不能替代 DNA 测序/FISH。"
 
 
-def _copykat_enabled(config: dict[str, Any], module_cfg: dict[str, Any]) -> bool:
-    """CopyKAT only runs when the operator explicitly opts in."""
-    if module_cfg.get("run_copykat") is True:
+def _cnv_backend_enabled(module_cfg: dict[str, Any], *, flag_key: str, backend_id: str) -> bool:
+    if module_cfg.get(flag_key) is True:
         return True
     backend_sel = module_cfg.get("backend")
-    if isinstance(backend_sel, str) and backend_sel == COPYKAT_BACKEND_ID:
+    if isinstance(backend_sel, str) and backend_sel == backend_id:
         return True
-    if isinstance(backend_sel, list) and COPYKAT_BACKEND_ID in backend_sel:
+    if isinstance(backend_sel, list) and backend_id in backend_sel:
         return True
     backends = module_cfg.get("backends")
-    if isinstance(backends, dict) and backends.get(COPYKAT_BACKEND_ID) is True:
+    if isinstance(backends, dict) and backends.get(backend_id) is True:
         return True
-    if isinstance(backends, list) and COPYKAT_BACKEND_ID in backends:
+    if isinstance(backends, list) and backend_id in backends:
         return True
     return False
 
 
+def _copykat_enabled(config: dict[str, Any], module_cfg: dict[str, Any]) -> bool:
+    """CopyKAT only runs when the operator explicitly opts in."""
+    return _cnv_backend_enabled(module_cfg, flag_key="run_copykat", backend_id=COPYKAT_BACKEND_ID)
+
+
+def _infercnv_enabled(config: dict[str, Any], module_cfg: dict[str, Any]) -> bool:
+    """inferCNV only runs when the operator explicitly opts in."""
+    return _cnv_backend_enabled(module_cfg, flag_key="run_infercnv", backend_id=INFERCNV_BACKEND_ID)
+
+
 def _integer_count_gate(matrix: pd.DataFrame) -> tuple[bool, str]:
-    """Reject log/normalized/small-fraction matrices; CopyKAT needs raw counts."""
+    """Reject log/normalized/small-fraction matrices; CNV inference needs raw counts."""
     if matrix is None or matrix.empty:
         return False, "empty_count_matrix"
-    values = matrix.to_numpy(dtype=float)
+    try:
+        values = matrix.to_numpy(dtype=float)
+    except (TypeError, ValueError):
+        return False, "non_numeric_count_matrix"
     if not np.isfinite(values).all():
         return False, "non_finite_values_in_count_matrix"
     if (values < 0).any():
@@ -642,6 +863,133 @@ def _integer_count_gate(matrix: pd.DataFrame) -> tuple[bool, str]:
     if float(values.sum()) == 0.0:
         return False, "zero_total_counts"
     return True, ""
+
+
+def _cnv_row(backend_id: str, status: str, reason: str, warning: str) -> dict[str, Any]:
+    return {
+        "backend_id": backend_id,
+        "status": status,
+        "analysis_level": "smoke_backend",
+        "delivery_allowed": False,
+        "validation_evidence_allowed": False,
+        "reason": reason,
+        "skip_reason": reason,
+        "interpretation_warning": warning,
+    }
+
+
+def _copykat_row(status: str, reason: str) -> dict[str, Any]:
+    return _cnv_row(COPYKAT_BACKEND_ID, status, reason, COPYKAT_WARNING)
+
+
+def _write_cnv_status(
+    path: Path,
+    *,
+    backend_id: str,
+    status: str,
+    reason: str,
+    analysis_level: str,
+    warning: str,
+    ncores: int | None = None,
+) -> None:
+    pd.DataFrame(
+        [{
+            "backend_id": backend_id,
+            "status": status,
+            "reason": reason,
+            "analysis_level": analysis_level,
+            "ncores": ncores if ncores is not None else "",
+            "method_boundary": warning,
+            "delivery_allowed": False,
+        }]
+    ).to_csv(path, sep="\t", index=False)
+
+
+def _write_copykat_status(path: Path, status: str, reason: str, analysis_level: str, *, ncores: int | None = None) -> None:
+    _write_cnv_status(
+        path,
+        backend_id=COPYKAT_BACKEND_ID,
+        status=status,
+        reason=reason,
+        analysis_level=analysis_level,
+        warning=COPYKAT_WARNING,
+        ncores=ncores,
+    )
+
+
+def _prepare_cnv_counts_tsv(matrix: pd.DataFrame, counts_path: Path) -> None:
+    with_counts = matrix.copy()
+    with_counts.index = with_counts.index.astype(str)
+    with_counts.columns = with_counts.columns.astype(str)
+    with_counts.insert(0, "gene", with_counts.index)
+    with_counts.to_csv(counts_path, sep="\t", index=False)
+
+
+def _prepare_cnv_backend_gate(
+    *,
+    config: dict[str, Any],
+    data: dict[str, Any],
+    backend_id: str,
+    tag: str,
+    r_package: str,
+    script_name: str,
+    warning: str,
+    enabled: bool,
+    status_path: Path,
+    analysis_level: str,
+) -> tuple[dict[str, Any] | None, Path | None, Path | None, pd.DataFrame | None]:
+    if not enabled:
+        return _cnv_row(backend_id, "skipped", f"{tag}_not_enabled", warning), None, None, None
+    matrix = data.get("matrix") if isinstance(data, dict) else None
+    ok, gate_reason = _integer_count_gate(matrix if isinstance(matrix, pd.DataFrame) else pd.DataFrame())
+    if not ok:
+        _write_cnv_status(status_path, backend_id=backend_id, status="blocked", reason=gate_reason, analysis_level=analysis_level, warning=warning)
+        return _cnv_row(backend_id, "blocked", gate_reason, warning), None, None, None
+    rscript = resolve_rscript("tumor_sc")
+    if rscript is None:
+        _write_cnv_status(status_path, backend_id=backend_id, status="skipped", reason="dependency_missing:Rscript", analysis_level=analysis_level, warning=warning)
+        return _cnv_row(backend_id, "skipped", "dependency_missing:Rscript", warning), None, None, None
+    probe = subprocess.run(
+        [str(rscript), "-e", f'if(!requireNamespace("{r_package}", quietly=TRUE)) quit(status=2)'],
+        check=False, capture_output=True, text=True, timeout=120,
+    )
+    if probe.returncode != 0:
+        _write_cnv_status(status_path, backend_id=backend_id, status="skipped", reason=f"dependency_missing:{r_package}", analysis_level=analysis_level, warning=warning)
+        return _cnv_row(backend_id, "skipped", f"dependency_missing:{r_package}", warning), None, None, None
+    script = resolve_packaged_asset("scripts", "R", script_name)
+    return None, rscript, script, matrix
+
+
+def _run_cnv_r_command(
+    *,
+    config: dict[str, Any],
+    command: list[str],
+    log_path: Path,
+    status_path: Path,
+    backend_id: str,
+    tag: str,
+    warning: str,
+    analysis_level: str,
+    ncores: int,
+) -> dict[str, Any] | None:
+    try:
+        with apply_thread_budget(thread_budget(config)):
+            completed = subprocess.run(command, check=True, capture_output=True, text=True, timeout=3600)
+        log_path.write_text(
+            "COMMAND\t" + " ".join(command) + "\n\nSTDOUT\n" + (completed.stdout or "") + "\n\nSTDERR\n" + (completed.stderr or ""),
+            encoding="utf-8",
+        )
+        return None
+    except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+        stdout = getattr(exc, "stdout", "") or ""
+        stderr = getattr(exc, "stderr", "") or ""
+        log_path.write_text(
+            "COMMAND\t" + " ".join(command) + f"\n\nERROR\t{exc}\n\nSTDOUT\n{stdout}\n\nSTDERR\n{stderr}",
+            encoding="utf-8",
+        )
+        reason = f"{tag}_failed:{type(exc).__name__}"
+        _write_cnv_status(status_path, backend_id=backend_id, status="failed", reason=reason, analysis_level=analysis_level, warning=warning)
+        return _cnv_row(backend_id, "failed", reason, warning)
 
 
 def _run_copykat_backend(
@@ -659,35 +1007,23 @@ def _run_copykat_backend(
         directory.mkdir(parents=True, exist_ok=True)
     status_path = tables_dir / "copykat_backend_status.tsv"
     artifacts = {"copykat_backend_status": str(status_path)}
-    if not _copykat_enabled(config, module_cfg):
-        return _copykat_row("skipped", "copykat_not_enabled"), artifacts
-
-    matrix = data.get("matrix") if isinstance(data, dict) else None
-    ok, gate_reason = _integer_count_gate(matrix if isinstance(matrix, pd.DataFrame) else pd.DataFrame())
-    if not ok:
-        _write_copykat_status(status_path, "blocked", gate_reason, analysis_level)
-        return _copykat_row("blocked", gate_reason), artifacts
-
-    rscript = resolve_rscript("tumor_sc")
-    if rscript is None:
-        _write_copykat_status(status_path, "skipped", "dependency_missing:Rscript", analysis_level)
-        return _copykat_row("skipped", "dependency_missing:Rscript"), artifacts
-
-    probe = subprocess.run(
-        [str(rscript), "-e", 'if(!requireNamespace("copykat", quietly=TRUE)) quit(status=2)'],
-        check=False, capture_output=True, text=True, timeout=120,
+    blocked_row, rscript, script, matrix = _prepare_cnv_backend_gate(
+        config=config,
+        data=data,
+        backend_id=COPYKAT_BACKEND_ID,
+        tag="copykat",
+        r_package="copykat",
+        script_name="tumor_cnv_copykat.R",
+        warning=COPYKAT_WARNING,
+        enabled=_copykat_enabled(config, module_cfg),
+        status_path=status_path,
+        analysis_level=analysis_level,
     )
-    if probe.returncode != 0:
-        _write_copykat_status(status_path, "skipped", "dependency_missing:copykat", analysis_level)
-        return _copykat_row("skipped", "dependency_missing:copykat"), artifacts
+    if blocked_row is not None or rscript is None or script is None or matrix is None:
+        return blocked_row or _copykat_row("skipped", "copykat_not_enabled"), artifacts
 
-    script = resolve_packaged_asset("scripts", "R", "tumor_cnv_copykat.R")
     counts_path = tables_dir / "copykat_input_counts.tsv"
-    with_counts = matrix.copy()
-    with_counts.index = with_counts.index.astype(str)
-    with_counts.columns = with_counts.columns.astype(str)
-    with_counts.insert(0, "gene", with_counts.index)
-    with_counts.to_csv(counts_path, sep="\t", index=False)
+    _prepare_cnv_counts_tsv(matrix, counts_path)
     out_dir = tables_dir / "copykat"
     out_dir.mkdir(parents=True, exist_ok=True)
     ncores = thread_budget(config).threads
@@ -698,46 +1034,152 @@ def _run_copykat_backend(
         "--sample-name", "ultimate_tumor_sc",
         "--ncores", str(ncores),
     ]
-    try:
-        with apply_thread_budget(thread_budget(config)):
-            completed = subprocess.run(command, check=True, capture_output=True, text=True, timeout=3600)
-        (logs_dir / "copykat_backend.log").write_text(
-            "COMMAND\t" + " ".join(command) + "\n\nSTDOUT\n" + completed.stdout + "\n\nSTDERR\n" + completed.stderr,
-            encoding="utf-8",
-        )
-    except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
-        _write_copykat_status(status_path, "failed", f"copykat_failed:{type(exc).__name__}", analysis_level)
-        return _copykat_row("failed", f"copykat_failed:{type(exc).__name__}"), artifacts
+    failed_row = _run_cnv_r_command(
+        config=config,
+        command=command,
+        log_path=logs_dir / "copykat_backend.log",
+        status_path=status_path,
+        backend_id=COPYKAT_BACKEND_ID,
+        tag="copykat",
+        warning=COPYKAT_WARNING,
+        analysis_level=analysis_level,
+        ncores=ncores,
+    )
+    if failed_row is not None:
+        return failed_row, artifacts
 
     _write_copykat_status(status_path, "ready", "", analysis_level, ncores=ncores)
     for name in ("copykat_predictions.tsv", "copykat_cna_preview.tsv"):
         if (out_dir / name).exists():
             artifacts[name.replace(".tsv", "")] = str(out_dir / name)
+    for extra, key in (("copykat_backend_manifest.json", "copykat_backend_manifest"), ("copykat_versions.tsv", "copykat_versions")):
+        if (out_dir / extra).exists():
+            artifacts[key] = str(out_dir / extra)
     return _copykat_row("ready", ""), artifacts
 
 
-def _copykat_row(status: str, reason: str) -> dict[str, Any]:
-    return {
-        "backend_id": COPYKAT_BACKEND_ID,
-        "status": status,
-        "analysis_level": "smoke_backend",
-        "delivery_allowed": False,
-        "validation_evidence_allowed": False,
-        "reason": reason,
-        "skip_reason": reason,
-        "interpretation_warning": COPYKAT_WARNING,
-    }
+def _infer_normal_ref_groups(cells: pd.DataFrame, module_cfg: dict[str, Any]) -> str:
+    explicit = module_cfg.get("infercnv_ref_groups") or module_cfg.get("ref_groups")
+    if isinstance(explicit, list):
+        return ",".join(str(x).strip() for x in explicit if str(x).strip())
+    if isinstance(explicit, str) and explicit.strip():
+        return explicit.strip()
+    if cells is None or cells.empty or "cell_type" not in cells.columns:
+        return ""
+    counts = cells["cell_type"].astype(str).value_counts()
+    normal_mask = cells["cell_type"].astype(str).str.contains(
+        r"T cell|B cell|NK|myeloid|macrophage|monocyte|dendritic|immune|fibro|CAF|endo|stromal|PBMC",
+        case=False,
+        regex=True,
+    )
+    candidates = sorted({str(ct) for ct in cells.loc[normal_mask, "cell_type"].astype(str) if counts.get(ct, 0) >= 2})
+    if not candidates or len(candidates) >= counts.shape[0]:
+        return ""
+    return ",".join(candidates)
 
 
-def _write_copykat_status(path: Path, status: str, reason: str, analysis_level: str, *, ncores: int | None = None) -> None:
-    pd.DataFrame(
-        [{
-            "backend_id": COPYKAT_BACKEND_ID,
-            "status": status,
-            "reason": reason,
-            "analysis_level": analysis_level,
-            "ncores": ncores if ncores is not None else "",
-            "method_boundary": COPYKAT_WARNING,
-            "delivery_allowed": False,
-        }]
-    ).to_csv(path, sep="\t", index=False)
+def _run_infercnv_backend(
+    *,
+    config: dict[str, Any],
+    data: dict[str, Any],
+    tables_dir: Path,
+    figures_dir: Path,
+    objects_dir: Path,
+    logs_dir: Path,
+    analysis_level: str,
+) -> tuple[dict[str, Any], dict[str, str]]:
+    module_cfg = _module_cfg(config)
+    for directory in (tables_dir, figures_dir, objects_dir, logs_dir):
+        directory.mkdir(parents=True, exist_ok=True)
+    status_path = tables_dir / "infercnv_backend_status.tsv"
+    artifacts = {"infercnv_backend_status": str(status_path)}
+    blocked_row, rscript, script, matrix = _prepare_cnv_backend_gate(
+        config=config,
+        data=data,
+        backend_id=INFERCNV_BACKEND_ID,
+        tag="infercnv",
+        r_package="infercnv",
+        script_name="tumor_cnv_infercnv.R",
+        warning=INFERCNV_WARNING,
+        enabled=_infercnv_enabled(config, module_cfg),
+        status_path=status_path,
+        analysis_level=analysis_level,
+    )
+    if blocked_row is not None or rscript is None or script is None or matrix is None:
+        return blocked_row or _cnv_row(INFERCNV_BACKEND_ID, "skipped", "infercnv_not_enabled", INFERCNV_WARNING), artifacts
+
+    counts_path = tables_dir / "infercnv_input_counts.tsv"
+    _prepare_cnv_counts_tsv(matrix, counts_path)
+    cells = data.get("cells") if isinstance(data, dict) else None
+    mat_cols = [str(c) for c in matrix.columns]
+    if isinstance(cells, pd.DataFrame) and not cells.empty and "cell_id" in cells.columns:
+        cell_lookup = cells.drop_duplicates("cell_id").set_index(cells["cell_id"].astype(str))
+        ann_df = pd.DataFrame({
+            "cell_id": mat_cols,
+            "cell_type": [str(cell_lookup.loc[cid, "cell_type"]) if cid in cell_lookup.index and "cell_type" in cell_lookup.columns else "unknown" for cid in mat_cols],
+        })
+    else:
+        ann_df = pd.DataFrame({"cell_id": mat_cols, "cell_type": ["unknown"] * len(mat_cols)})
+    ann_path = tables_dir / "infercnv_annotations.tsv"
+    ann_df.to_csv(ann_path, sep="\t", index=False, header=False)
+
+    out_dir = tables_dir / "infercnv"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    ncores = thread_budget(config).threads
+    organism = str((config.get("project") or {}).get("organism", "human")).lower()
+    species = "mouse" if organism.startswith("mm") or organism == "mouse" else "human"
+    command = [
+        str(rscript), str(script),
+        "--counts", str(counts_path),
+        "--annotations", str(ann_path),
+        "--output-dir", str(out_dir),
+        "--species", species,
+        "--cutoff", str(module_cfg.get("infercnv_cutoff", "0.1")),
+        "--ncores", str(ncores),
+    ]
+    gene_order = data.get("gene_order") if isinstance(data, dict) else None
+    if isinstance(gene_order, pd.DataFrame) and not gene_order.empty:
+        go_path = tables_dir / "infercnv_gene_order.tsv"
+        gene_order.to_csv(go_path, sep="\t", index=False, header=False)
+        command.extend(["--gene-order", str(go_path)])
+    ref_groups = _infer_normal_ref_groups(ann_df, module_cfg)
+    if ref_groups:
+        command.extend(["--ref-groups", ref_groups])
+
+    failed_row = _run_cnv_r_command(
+        config=config,
+        command=command,
+        log_path=logs_dir / "infercnv_backend.log",
+        status_path=status_path,
+        backend_id=INFERCNV_BACKEND_ID,
+        tag="infercnv",
+        warning=INFERCNV_WARNING,
+        analysis_level=analysis_level,
+        ncores=ncores,
+    )
+    if failed_row is not None:
+        return failed_row, artifacts
+
+    _write_cnv_status(
+        status_path,
+        backend_id=INFERCNV_BACKEND_ID,
+        status="ready",
+        reason="",
+        analysis_level=analysis_level,
+        warning=INFERCNV_WARNING,
+        ncores=ncores,
+    )
+    for name, key in (
+        ("infercnv_cell_cnv_summary.tsv", "infercnv_cell_cnv_summary"),
+        ("infercnv_gene_summary.tsv", "infercnv_gene_summary"),
+        ("infercnv_versions.tsv", "infercnv_versions"),
+        ("infercnv_backend_manifest.json", "infercnv_backend_manifest"),
+    ):
+        if (out_dir / name).exists():
+            artifacts[key] = str(out_dir / name)
+    heatmap_src = out_dir / "infercnv_heatmap.png"
+    if heatmap_src.exists():
+        heatmap_dst = figures_dir / "infercnv_heatmap.png"
+        heatmap_dst.write_bytes(heatmap_src.read_bytes())
+        artifacts["infercnv_heatmap"] = str(heatmap_dst)
+    return _cnv_row(INFERCNV_BACKEND_ID, "ready", "", INFERCNV_WARNING), artifacts

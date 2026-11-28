@@ -183,3 +183,80 @@ def test_copykat_runtime_dependency_checker_reports_missing_packages() -> None:
     )
 
     assert _missing_copykat_runtime_dependencies(status) == ["MCMCpack"]
+
+
+def test_infercnv_approved_execution_with_fake_rscript(tmp_path: Path) -> None:
+    rng = np.random.default_rng(7)
+    genes = [f"Gene{i}" for i in range(12)]
+    x = rng.poisson(3, size=(20, len(genes))).astype(float)
+    obs = pd.DataFrame(
+        {
+            "sample_origin_harmonized": ["S1"] * 10 + ["S2"] * 10,
+            "cell_type_level1_harmonized": ["Epithelial"] * 10 + ["T cell"] * 10,
+        },
+        index=[f"cell{i}" for i in range(20)],
+    )
+    var = pd.DataFrame(
+        {
+            "Chromosome.Name": ["1"] * 6 + ["2"] * 6,
+            "Gene.Start..bp.": np.arange(1, 13) * 100,
+            "Gene.End..bp.": np.arange(1, 13) * 100 + 50,
+        },
+        index=genes,
+    )
+    adata = ad.AnnData(X=x, obs=obs, var=var)
+    input_h5ad = tmp_path / "input.h5ad"
+    adata.write_h5ad(input_h5ad)
+
+    recorded = tmp_path / "infercnv_args.json"
+    fake_r = tmp_path / "fake_Rscript.py"
+    fake_r.write_text(
+        f"""#!/usr/bin/env python3
+import json
+import sys
+from pathlib import Path
+
+args = sys.argv[1:]
+if "-e" in args:
+    text = args[args.index("-e") + 1]
+    if "requireNamespace" in text:
+        print("TRUE\\t1.22.0")
+    raise SystemExit(0)
+
+out_dir = Path(args[args.index("--output-dir") + 1])
+out_dir.mkdir(parents=True, exist_ok=True)
+Path({str(recorded)!r}).write_text(json.dumps(args), encoding="utf-8")
+(out_dir / "infercnv_cell_cnv_summary.tsv").write_text("cell_id\\tcell_type\\tcnv_score\\ncell0\\tEpithelial\\t0.3\\n", encoding="utf-8")
+(out_dir / "infercnv_gene_summary.tsv").write_text("gene\\tchr\\tmean_residual\\nGene0\\tchr1\\t0.1\\n", encoding="utf-8")
+(out_dir / "infercnv_versions.tsv").write_text("package\\tversion\\ninfercnv\\t1.22.0\\n", encoding="utf-8")
+(out_dir / "infercnv_backend_manifest.json").write_text(json.dumps({{"status": "ready"}}), encoding="utf-8")
+(out_dir / "infercnv_heatmap.png").write_bytes(b"PNG")
+""",
+        encoding="utf-8",
+    )
+    fake_r.chmod(0o755)
+
+    out_dir = tmp_path / "out_infercnv"
+    manifest = run_validation(
+        input_h5ad=input_h5ad,
+        output_dir=out_dir,
+        max_cells=20,
+        random_seed=1,
+        rscript=fake_r,
+        run_copykat=False,
+        run_infercnv=True,
+        approve_full_cnv_backend=True,
+        ncores=2,
+    )
+
+    assert manifest["status"] == "ready"
+    assert manifest["analysis_level"] == "validated_backend"
+    assert manifest["validation_evidence_allowed"] is True
+    assert manifest["delivery_allowed"] is False
+    attempts = pd.read_csv(out_dir / "results" / "tables" / "backend_attempts.tsv", sep="\t")
+    row = attempts[attempts["tool"] == "inferCNV"].iloc[0]
+    assert row["status"] == "ready"
+    assert (out_dir / "results" / "figures" / "infercnv_heatmap.png").is_file()
+    called_args = json.loads(recorded.read_text(encoding="utf-8"))
+    assert called_args[called_args.index("--ncores") + 1] == "2"
+    assert "--gene-order" in called_args

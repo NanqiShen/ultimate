@@ -96,6 +96,7 @@ def test_v3_tabular_public_backends_are_evidence_gated_entrypoints() -> None:
     expected = {
         "rnaseq.matrix.python_mvp": "slurm/bulk_validation_suite.sbatch",
         "rnaseq.de.deseq2_edger": "slurm/bulk_validation_suite.sbatch",
+        "rnaseq.upstream.salmon_tximport": "slurm/upstream_bulk_rnaseq_salmon.sbatch",
         "publicdb.cached_tables.python_mvp": "slurm/bulk_validation_suite.sbatch",
         "clinical_assoc.default.sample_level_stats": "slurm/bulk_validation_suite.sbatch",
         "wgcna.default.ready_matrix": "slurm/bulk_validation_suite.sbatch",
@@ -112,6 +113,7 @@ def test_v3_tabular_public_backends_are_evidence_gated_entrypoints() -> None:
         "scrna.communication.nichenet_optional": "slurm/scrna_nichenet_validation.sbatch",
         "scrna.pseudobulk.deseq2_edger": "slurm/scrna_pseudobulk_de.sbatch",
         "scrna.tumor.copykat": "slurm/tumor_sc_copykat_small_validation.sbatch",
+        "scrna.tumor.infercnv": "slurm/tumor_sc_copykat_small_validation.sbatch",
         "scrna.velocity.scvelo": "slurm/scrna_velocity.sbatch",
         "functional_state.default.signature_scoring": "slurm/bulk_validation_suite.sbatch",
         "tumor_sc.default.summary_handoff": "slurm/tumor_sc_backend_validation.sbatch",

@@ -99,6 +99,13 @@ def normalize_config(config: dict[str, Any], base_dir: Path) -> dict[str, Any]:
             "signature_matrix",
             "validated_run_dir",
             "validation_run_dir",
+            "salmon_quant_dir",
+            "quant_dir",
+            "quant_files",
+            "tx2gene",
+            "gtf",
+            "tximport_rds",
+            "gene_order",
         ):
             if module_cfg.get(path_key):
                 module_cfg[path_key] = str(resolve_path(base_dir, module_cfg[path_key]))

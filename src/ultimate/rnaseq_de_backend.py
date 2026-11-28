@@ -9,6 +9,7 @@ from typing import Any
 import pandas as pd
 
 from ultimate.env_router import resolve_packaged_asset, resolve_rscript
+from ultimate.tximport_backend import run_salmon_tximport
 
 
 RNASEQ_DE_BACKEND_ID = "rnaseq.de.deseq2_edger"
@@ -47,11 +48,43 @@ def run_rnaseq_de_backend(
     backend_id = RNASEQ_DE_BACKEND_ID
     counts = Path(str(counts_path)).expanduser() if counts_path else None
     samples = Path(str(samplesheet_path)).expanduser() if samplesheet_path else None
+    tximport_rds_path: Path | None = (
+        Path(str(module_cfg["tximport_rds"])).expanduser()
+        if module_cfg.get("tximport_rds")
+        else None
+    )
+    tximport_manifest_payload: dict[str, Any] | None = None
+    quant_dir_cfg = module_cfg.get("salmon_quant_dir") or module_cfg.get("quant_dir")
+    quant_files_cfg = module_cfg.get("quant_files")
+    if tximport_rds_path is None and (quant_dir_cfg or quant_files_cfg):
+        tx_out = tables_dir / "tximport"
+        tximport_manifest_payload = run_salmon_tximport(
+            output_dir=tx_out,
+            quant_dir=Path(str(quant_dir_cfg)) if quant_dir_cfg else None,
+            quant_files=Path(str(quant_files_cfg)) if quant_files_cfg else None,
+            tx2gene=Path(str(module_cfg["tx2gene"])) if module_cfg.get("tx2gene") else None,
+            gtf=Path(str(module_cfg["gtf"])) if module_cfg.get("gtf") else None,
+            counts_from_abundance=str(module_cfg.get("counts_from_abundance", "no")),
+            analysis_level=analysis_level,
+            module_cfg=module_cfg,
+        )
+        if tximport_manifest_payload.get("status") == "ready":
+            tx_arts = tximport_manifest_payload.get("artifacts") or {}
+            if tx_arts.get("counts_gene"):
+                counts = Path(str(tx_arts["counts_gene"]))
+                artifacts["counts_gene"] = counts
+            if tx_arts.get("tximport_rds"):
+                tximport_rds_path = Path(str(tx_arts["tximport_rds"]))
+                artifacts["tximport_rds"] = tximport_rds_path
+            artifacts["tximport_manifest"] = Path(str(tximport_manifest_payload.get("manifest_path", tx_out / "tximport_manifest.json")))
+
     status = "skipped"
     reason = ""
     versions: dict[str, str] = {}
 
-    if counts is None or not counts.exists():
+    if tximport_manifest_payload is not None and tximport_manifest_payload.get("status") != "ready":
+        reason = str(tximport_manifest_payload.get("skip_reason") or "tximport_failed")
+    elif counts is None or not counts.exists():
         reason = f"missing_count_matrix:{counts or 'not_configured'}"
     elif samples is None or not samples.exists():
         reason = f"missing_samplesheet:{samples or 'not_configured'}"
@@ -97,6 +130,8 @@ def run_rnaseq_de_backend(
                     "--analysis-level",
                     analysis_level,
                 ]
+                if tximport_rds_path is not None and tximport_rds_path.exists():
+                    command.extend(["--tximport-rds", str(tximport_rds_path)])
                 try:
                     completed = subprocess.run(command, check=True, text=True, capture_output=True)
                     status = "ready"

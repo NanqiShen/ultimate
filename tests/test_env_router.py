@@ -25,9 +25,9 @@ def _clean_env(monkeypatch):
         ENV_ENV_ROOT,
         env_router.ENV_RSCRIPT,
         "ULTIMATE_ASSET_ROOT",
-        "ULTIMATE_R_ENV_SCRNA",
-        "ULTIMATE_R_ENV_RNASEQ",
     ):
+        monkeypatch.delenv(name, raising=False)
+    for name in [key for key in os.environ if key.startswith(env_router.ENV_R_ENV_PREFIX)]:
         monkeypatch.delenv(name, raising=False)
     # PATH-based Rscript would mask the environment_root step.
     monkeypatch.setattr(env_router.shutil, "which", lambda name: None)
@@ -112,6 +112,16 @@ def test_priority_3_first_preferred_env_wins(tmp_path, monkeypatch):
     _make_rscript(envs / "ultimate-rnaseq" / "bin" / "Rscript")
 
     assert env_router.resolve_rscript("rnaseq") == bio_r.resolve()
+
+
+def test_priority_3_tumor_sc_prefers_scrna_r_over_bio_r(tmp_path, monkeypatch):
+    envs = tmp_path / "envs"
+    monkeypatch.setenv(ENV_ENV_ROOT, str(envs))
+    _make_rscript(envs / "ultimate-bio-r" / "bin" / "Rscript")
+    scrna_r = _make_rscript(envs / "ultimate-scrna-r" / "bin" / "Rscript")
+
+    assert env_router.resolve_rscript("tumor_sc") == scrna_r.resolve()
+    assert env_router.describe_rscript("tumor_sc")["source"] == "environment_root:ultimate-scrna-r"
 
 
 def test_priority_4_path_fallback(tmp_path, monkeypatch):

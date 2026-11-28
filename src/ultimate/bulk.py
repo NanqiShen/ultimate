@@ -90,43 +90,92 @@ def run_bulk_module(
         directory.mkdir(parents=True, exist_ok=True)
 
     module_cfg = (config.get("modules") or {}).get(module_name) or {}
+    working_cfg = dict(module_cfg)
+    raw_cfg = working_cfg.get("raw") if isinstance(working_cfg.get("raw"), dict) else {}
+    if _is_raw_qc_disabled_matrix(working_cfg.get("input_matrix")):
+        working_cfg.pop("input_matrix", None)
+    if _is_raw_qc_disabled_matrix(raw_cfg.get("output_matrix")):
+        raw_cfg = dict(raw_cfg)
+        raw_cfg.pop("output_matrix", None)
+        working_cfg["raw"] = raw_cfg
+
     design = config.get("design") or {}
-    input_matrix = module_cfg.get("input_matrix")
-    require_real_inputs_for_production(config, module_name, module_cfg, input_matrix)
-    inputs = _load_bulk_inputs(module_name, module_cfg, samples)
+    input_matrix = working_cfg.get("input_matrix")
+    pre_tximport_artifacts: dict[str, str] = {}
+    quant_dir_cfg = working_cfg.get("salmon_quant_dir") or working_cfg.get("quant_dir")
+    quant_files_cfg = working_cfg.get("quant_files")
+    if (
+        module_name == "rnaseq"
+        and not input_matrix
+        and not working_cfg.get("matrix_path")
+        and not working_cfg.get("tximport_rds")
+        and (quant_dir_cfg or quant_files_cfg)
+        and (working_cfg.get("tx2gene") or working_cfg.get("gtf"))
+    ):
+        from ultimate.tximport_backend import run_salmon_tximport
+
+        tx_out = tables_dir / "tximport"
+        tx_res = run_salmon_tximport(
+            output_dir=tx_out,
+            quant_dir=Path(str(quant_dir_cfg)) if quant_dir_cfg else None,
+            quant_files=Path(str(quant_files_cfg)) if quant_files_cfg else None,
+            tx2gene=Path(str(working_cfg["tx2gene"])) if working_cfg.get("tx2gene") else None,
+            gtf=Path(str(working_cfg["gtf"])) if working_cfg.get("gtf") else None,
+            counts_from_abundance=str(working_cfg.get("counts_from_abundance", "no")),
+            analysis_level=str(working_cfg.get("analysis_level") or "validated_backend"),
+            module_cfg=working_cfg,
+        )
+        tx_arts = tx_res.get("artifacts") if isinstance(tx_res.get("artifacts"), dict) else {}
+        if tx_res.get("status") == "ready" and tx_arts.get("counts_gene"):
+            input_matrix = str(tx_arts["counts_gene"])
+            working_cfg["input_matrix"] = input_matrix
+            if tx_arts.get("tximport_rds"):
+                working_cfg["tximport_rds"] = str(tx_arts["tximport_rds"])
+                pre_tximport_artifacts["tximport_rds"] = str(tx_arts["tximport_rds"])
+            pre_tximport_artifacts["counts_gene"] = input_matrix
+            pre_tximport_artifacts["tximport_manifest"] = str(tx_res.get("manifest_path", tx_out / "tximport_manifest.json"))
+
+    require_real_inputs_for_production(config, module_name, working_cfg, input_matrix)
+    inputs = _load_bulk_inputs(module_name, working_cfg, samples)
     level = classify_analysis_level(
-        requested_level=module_cfg.get("analysis_level"),
+        requested_level=working_cfg.get("analysis_level"),
         input_path=input_matrix,
-        is_demo=_module_is_demo(config, module_cfg),
+        is_demo=_module_is_demo(config, working_cfg),
         is_stub=inputs.source == "demo_generated_matrix",
     )
     level_fields = level.to_manifest_fields()
     matrix = _normalize_matrix(module_name, inputs.matrix)
     stats = _differential_stats(matrix, samples, design)
     artifacts = {"tables": {}, "figures": {}, "objects": {}}
+    if "counts_gene" in pre_tximport_artifacts:
+        artifacts["tables"]["counts_gene"] = pre_tximport_artifacts["counts_gene"]
+    if "tximport_manifest" in pre_tximport_artifacts:
+        artifacts["tables"]["tximport_manifest"] = pre_tximport_artifacts["tximport_manifest"]
+    if "tximport_rds" in pre_tximport_artifacts:
+        artifacts["objects"]["tximport_rds"] = pre_tximport_artifacts["tximport_rds"]
     backend_plan_base = build_backend_plan(module_name, config)
     active_backend_ids = {str(row.get("backend_id")) for row in backend_plan_base.get("active_backends", []) if isinstance(row, dict)}
 
     artifacts["tables"].update(_write_common_tables(module_name, matrix, stats, samples, inputs, tables_dir))
-    artifacts["tables"].update(_write_module_tables(module_name, matrix, stats, samples, inputs, tables_dir, module_cfg))
+    artifacts["tables"].update(_write_module_tables(module_name, matrix, stats, samples, inputs, tables_dir, working_cfg))
     artifacts["figures"].update(_write_common_figures(module_name, matrix, stats, samples, figures_dir, design))
-    artifacts["figures"].update(_write_module_figures(module_name, matrix, stats, samples, inputs, figures_dir, module_cfg, inputs.clinical))
+    artifacts["figures"].update(_write_module_figures(module_name, matrix, stats, samples, inputs, figures_dir, working_cfg, inputs.clinical))
     artifacts["objects"].update(_write_bulk_objects(module_name, matrix, stats, inputs, objects_dir))
     backend_execution: list[dict[str, Any]] = []
     rnaseq_de_result: dict[str, Any] | None = None
     proteomics_limma_result: dict[str, Any] | None = None
     methylation_dmp_result: dict[str, Any] | None = None
-    if module_name == "rnaseq" and rnaseq_de_backend_requested(module_cfg):
+    if module_name == "rnaseq" and rnaseq_de_backend_requested(working_cfg):
         backend_samplesheet = _write_backend_samplesheet(samples, tables_dir)
         rnaseq_de_result = run_rnaseq_de_backend(
-            counts_path=_rnaseq_counts_path(module_cfg, inputs),
+            counts_path=_rnaseq_counts_path(working_cfg, inputs),
             samplesheet_path=backend_samplesheet,
             tables_dir=tables_dir,
             figures_dir=figures_dir,
             objects_dir=objects_dir,
             design=design,
             analysis_level=str(level_fields.get("analysis_level") or "smoke_backend"),
-            module_cfg=module_cfg,
+            module_cfg=working_cfg,
         )
         backend_execution.append(
             {
@@ -137,7 +186,7 @@ def run_bulk_module(
             }
         )
         de_artifacts = rnaseq_de_result.get("artifacts") if isinstance(rnaseq_de_result.get("artifacts"), dict) else {}
-        for key in ("de_results", "deseq2_edgeR_de_results", "de_backend_status", "de_backend_versions", "manifest"):
+        for key in ("de_results", "deseq2_edgeR_de_results", "de_backend_status", "de_backend_versions", "manifest", "counts_gene", "tximport_manifest"):
             if key in de_artifacts:
                 artifacts["tables"][key] = str(de_artifacts[key])
         for key in ("volcano", "top_gene_heatmap"):
@@ -145,6 +194,8 @@ def run_bulk_module(
                 artifacts["figures"][f"de_backend_{key}"] = str(de_artifacts[key])
         if "rds" in de_artifacts:
             artifacts["objects"]["rnaseq_de_backend_rds"] = str(de_artifacts["rds"])
+        if "tximport_rds" in de_artifacts:
+            artifacts["objects"]["tximport_rds"] = str(de_artifacts["tximport_rds"])
     if module_name == "proteomics" and "proteomics.de.limma_optional" in active_backend_ids:
         proteomics_limma_result = _run_proteomics_limma_backend(
             matrix=matrix,
@@ -443,6 +494,20 @@ def _first_existing_path(*values: Any) -> Path | None:
         if path.exists():
             return path
     return None
+
+
+def _is_raw_qc_disabled_matrix(value: Any) -> bool:
+    if not value:
+        return False
+    path = Path(str(value))
+    if not path.is_file() or path.suffix.lower() not in {".tsv", ".txt", ".csv"}:
+        return False
+    try:
+        sep = "," if path.suffix.lower() == ".csv" else "\t"
+        head = pd.read_csv(path, sep=sep, nrows=3)
+    except Exception:
+        return False
+    return {"status", "note"}.issubset(head.columns) and "raw_qc_disabled" in set(head["status"].astype(str))
 
 
 def _read_matrix(path: Path) -> pd.DataFrame:

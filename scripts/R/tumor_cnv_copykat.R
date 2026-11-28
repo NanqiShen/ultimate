@@ -48,6 +48,8 @@ manifest_path <- file.path(output_dir, "copykat_backend_manifest.json")
 
 tryCatch(
   {
+    grDevices::pdf(NULL)
+    on.exit(grDevices::dev.off(), add = TRUE)
     if (!requireNamespace("copykat", quietly = TRUE)) {
       stop("copykat package is not available")
     }

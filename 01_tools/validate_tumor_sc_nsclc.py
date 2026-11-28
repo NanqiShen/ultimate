@@ -47,6 +47,9 @@ def main() -> None:
     parser.add_argument("--approve-full-cnv-backend", action="store_true", help="Allow guarded CopyKAT/inferCNV backend execution after raw-count gates pass.")
     parser.add_argument("--copykat-max-cells", type=int, default=500, help="Maximum cells exported to guarded CopyKAT validation backend.")
     parser.add_argument("--copykat-max-genes", type=int, default=6000, help="Maximum genes exported to guarded CopyKAT validation backend.")
+    parser.add_argument("--infercnv-max-cells", type=int, default=500, help="Maximum cells exported to guarded inferCNV validation backend.")
+    parser.add_argument("--infercnv-max-genes", type=int, default=6000, help="Maximum genes exported to guarded inferCNV validation backend.")
+    parser.add_argument("--ncores", type=int, default=1, help="Worker thread/process count passed to CopyKAT/inferCNV.")
     parser.add_argument(
         "--gene-order-reference-h5ad",
         type=Path,
@@ -65,6 +68,9 @@ def main() -> None:
         approve_full_cnv_backend=args.approve_full_cnv_backend,
         copykat_max_cells=args.copykat_max_cells,
         copykat_max_genes=args.copykat_max_genes,
+        infercnv_max_cells=args.infercnv_max_cells,
+        infercnv_max_genes=args.infercnv_max_genes,
+        ncores=args.ncores,
         gene_order_reference_h5ad=args.gene_order_reference_h5ad,
     )
     print(json.dumps(manifest, indent=2, ensure_ascii=False))
@@ -81,6 +87,9 @@ def run_validation(
     approve_full_cnv_backend: bool = False,
     copykat_max_cells: int = 500,
     copykat_max_genes: int = 6000,
+    infercnv_max_cells: int = 500,
+    infercnv_max_genes: int = 6000,
+    ncores: int = 1,
     gene_order_reference_h5ad: Path | None = None,
 ) -> dict[str, Any]:
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -132,6 +141,8 @@ def run_validation(
         adata=adata,
         tables=tables,
         logs=logs,
+        figures=figures,
+        cell_type_key=cell_type_key,
         tool_status=tool_status,
         matrix_qc=matrix_qc,
         rscript=rscript,
@@ -140,6 +151,9 @@ def run_validation(
         approve_full_cnv_backend=approve_full_cnv_backend,
         copykat_max_cells=copykat_max_cells,
         copykat_max_genes=copykat_max_genes,
+        infercnv_max_cells=infercnv_max_cells,
+        infercnv_max_genes=infercnv_max_genes,
+        ncores=ncores,
     )
     backend_attempts.to_csv(tables / "backend_attempts.tsv", sep="\t", index=False)
 
@@ -150,7 +164,9 @@ def run_validation(
 
     object_path = objects / "tumor_sc_nsclc_validated.h5ad"
     adata.write_h5ad(object_path)
-    run_status = _validation_status_from_backend_attempts(backend_attempts, approve_full_cnv_backend, run_copykat)
+    run_status = _validation_status_from_backend_attempts(
+        backend_attempts, approve_full_cnv_backend, run_copykat, run_infercnv
+    )
     table_paths = sorted([*tables.rglob("*.tsv"), *tables.rglob("*.tsv.gz")])
     manifest: dict[str, Any] = {
         "generated_at": datetime.now(timezone.utc).isoformat(),
@@ -347,6 +363,8 @@ def _backend_attempts(
     adata,
     tables: Path,
     logs: Path,
+    figures: Path,
+    cell_type_key: str,
     tool_status: pd.DataFrame,
     matrix_qc: pd.DataFrame,
     rscript: Path,
@@ -355,6 +373,9 @@ def _backend_attempts(
     approve_full_cnv_backend: bool,
     copykat_max_cells: int,
     copykat_max_genes: int,
+    infercnv_max_cells: int = 500,
+    infercnv_max_genes: int = 6000,
+    ncores: int = 1,
 ) -> pd.DataFrame:
     source, matrix, var_names, count_status = _best_count_matrix(adata, matrix_qc)
     rows = []
@@ -395,10 +416,26 @@ def _backend_attempts(
                     source=source or "counts",
                     max_cells=copykat_max_cells,
                     max_genes=copykat_max_genes,
+                    ncores=ncores,
                 )
             )
         else:
-            row.update(_write_backend_preview(tool, matrix, tables, logs, source or "counts", "infercnv_full_backend_not_enabled_first_pass"))
+            row.update(
+                _execute_infercnv_backend(
+                    matrix=matrix,
+                    adata=adata,
+                    var_names=var_names,
+                    cell_type_key=cell_type_key,
+                    tables=tables,
+                    logs=logs,
+                    figures=figures,
+                    rscript=rscript,
+                    source=source or "counts",
+                    max_cells=infercnv_max_cells,
+                    max_genes=infercnv_max_genes,
+                    ncores=ncores,
+                )
+            )
         rows.append(row)
     return pd.DataFrame(rows)
 
@@ -483,6 +520,7 @@ def _execute_copykat_backend(
     source: str,
     max_cells: int,
     max_genes: int,
+    ncores: int = 1,
 ) -> dict[str, str]:
     runner = Path(__file__).parents[1] / "scripts" / "R" / "tumor_cnv_copykat.R"
     if not runner.exists():
@@ -527,7 +565,7 @@ def _execute_copykat_backend(
         "--sample-name",
         "ultimate_copykat",
         "--ncores",
-        "1",
+        str(max(1, int(ncores))),
     ]
     with log_path.open("w", encoding="utf-8") as log_handle:
         log_handle.write(f"command={' '.join(cmd)}\n")
@@ -543,16 +581,110 @@ def _execute_copykat_backend(
     }
 
 
-def _validation_status_from_backend_attempts(backend_attempts: pd.DataFrame, approve_full_cnv_backend: bool, run_copykat: bool) -> str:
-    if not approve_full_cnv_backend or not run_copykat:
+def _execute_infercnv_backend(
+    *,
+    matrix,
+    adata,
+    var_names: pd.Index | None,
+    cell_type_key: str,
+    tables: Path,
+    logs: Path,
+    figures: Path,
+    rscript: Path,
+    source: str,
+    max_cells: int,
+    max_genes: int,
+    ncores: int = 1,
+) -> dict[str, str]:
+    runner = Path(__file__).parents[1] / "scripts" / "R" / "tumor_cnv_infercnv.R"
+    if not runner.exists():
+        return _write_backend_preview("infercnv", matrix, tables, logs, source, "runner_missing:tumor_cnv_infercnv.R")
+    count_path = tables / "infercnv_counts_matrix.tsv.gz"
+    output_dir = tables / "infercnv_backend"
+    output_dir.mkdir(parents=True, exist_ok=True)
+    log_path = logs / "infercnv_backend.log"
+    manifest_path = output_dir / "infercnv_backend_manifest.json"
+    if var_names is None:
+        return _write_backend_preview("infercnv", matrix, tables, logs, source, "infercnv_var_names_unavailable")
+    try:
+        selected_cells, selected_genes = _export_copykat_counts(matrix, adata, var_names, count_path, max_cells=max_cells, max_genes=max_genes)
+    except Exception as exc:
+        log_path.write_text(f"infercnv input export failed: {exc}\n", encoding="utf-8")
+        manifest_path.write_text(
+            json.dumps(
+                {
+                    "status": "failed",
+                    "tool": "inferCNV",
+                    "error": str(exc),
+                    "interpretation_warning": "transcriptome_inferred_CNV_not_DNA_level_CNV",
+                },
+                indent=2,
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        return {
+            "status": "failed",
+            "output": str(manifest_path),
+            "log": str(log_path),
+            "reason": f"infercnv_input_export_failed:{exc}",
+        }
+    ann_sub_path = tables / "infercnv_annotations_subset.tsv"
+    sub_obs_ids = pd.Index(adata.obs_names[:selected_cells].astype(str)).map(_safe_cell_id)
+    sub_types = pd.Series(adata.obs[cell_type_key].iloc[:selected_cells]).astype(str).to_numpy()
+    pd.DataFrame({"cell_id": sub_obs_ids, "cell_type": sub_types}).to_csv(ann_sub_path, sep="\t", index=False, header=False)
+
+    cmd = [
+        str(rscript),
+        str(runner),
+        "--counts",
+        str(count_path),
+        "--annotations",
+        str(ann_sub_path),
+        "--output-dir",
+        str(output_dir),
+        "--ncores",
+        str(max(1, int(ncores))),
+    ]
+    gene_order_path = tables / "infercnv_gene_order.tsv"
+    if gene_order_path.exists():
+        cmd.extend(["--gene-order", str(gene_order_path)])
+    with log_path.open("w", encoding="utf-8") as log_handle:
+        log_handle.write(f"command={' '.join(cmd)}\n")
+        log_handle.write(f"matrix_source={source}\nselected_cells={selected_cells}\nselected_genes={selected_genes}\n")
+        proc = subprocess.run(cmd, text=True, stdout=log_handle, stderr=subprocess.STDOUT, check=False)
+    summary_path = output_dir / "infercnv_cell_cnv_summary.tsv"
+    heatmap_src = output_dir / "infercnv_heatmap.png"
+    if heatmap_src.exists():
+        (figures / "infercnv_heatmap.png").write_bytes(heatmap_src.read_bytes())
+    status = "ready" if proc.returncode == 0 and summary_path.exists() else "failed"
+    reason = "" if status == "ready" else f"infercnv_returncode:{proc.returncode}"
+    return {
+        "status": status,
+        "output": str(summary_path if status == "ready" else manifest_path),
+        "log": str(log_path),
+        "reason": reason,
+    }
+
+
+def _validation_status_from_backend_attempts(
+    backend_attempts: pd.DataFrame,
+    approve_full_cnv_backend: bool,
+    run_copykat: bool,
+    run_infercnv: bool = False,
+) -> str:
+    if not approve_full_cnv_backend or (not run_copykat and not run_infercnv):
         return "ready"
-    copykat = backend_attempts[backend_attempts["tool"] == "CopyKAT"]
-    if copykat.empty:
-        return "partial:copykat_backend_missing"
-    status = str(copykat.iloc[0].get("status", ""))
-    if status != "ready":
-        reason = str(copykat.iloc[0].get("reason", "copykat_backend_failed")).replace(":", "_") or "copykat_backend_failed"
-        return f"partial:copykat_backend_not_ready:{reason}"
+    for tool, requested, prefix in (("CopyKAT", run_copykat, "copykat"), ("inferCNV", run_infercnv, "infercnv")):
+        if not requested:
+            continue
+        matched = backend_attempts[backend_attempts["tool"] == tool]
+        if matched.empty:
+            return f"partial:{prefix}_backend_missing"
+        status = str(matched.iloc[0].get("status", ""))
+        if status != "ready":
+            reason = str(matched.iloc[0].get("reason", f"{prefix}_backend_failed")).replace(":", "_") or f"{prefix}_backend_failed"
+            return f"partial:{prefix}_backend_not_ready:{reason}"
     return "ready"
 
 

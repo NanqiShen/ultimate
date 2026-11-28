@@ -28,6 +28,15 @@ ENV_RSCRIPT = "ULTIMATE_RSCRIPT"
 ENV_R_ENV_PREFIX = "ULTIMATE_R_ENV_"
 
 DEFAULT_R_ENVS: tuple[str, ...] = ("ultimate-bio-r", "ultimate-rnaseq", "ultimate-scrna-r")
+MODULE_PREFERRED_R_ENVS: dict[str, tuple[str, ...]] = {
+    "tumor_sc": ("ultimate-scrna-r", "ultimate-bio-r", "ultimate-rnaseq"),
+}
+
+
+def _preferred_envs_for(module_name: str, preferred_envs: tuple[str, ...] | None) -> tuple[str, ...]:
+    if preferred_envs is not None:
+        return preferred_envs
+    return MODULE_PREFERRED_R_ENVS.get(str(module_name), DEFAULT_R_ENVS)
 
 
 def module_env_variable(module_name: str) -> str:
@@ -75,7 +84,7 @@ def _env_rscript(module_name: str) -> Path | None:
 def resolve_rscript(
     module_name: str,
     module_cfg: dict | None = None,
-    preferred_envs: tuple[str, ...] = DEFAULT_R_ENVS,
+    preferred_envs: tuple[str, ...] | None = None,
 ) -> Path | None:
     """Locate the ``Rscript`` for ``module_name``.
 
@@ -103,7 +112,7 @@ def resolve_rscript(
     from_env = _env_rscript(module_name)
     if from_env is not None:
         return from_env
-    for env_name in preferred_envs:
+    for env_name in _preferred_envs_for(module_name, preferred_envs):
         found = _usable_rscript(environment_root() / env_name / "bin" / "Rscript")
         if found is not None:
             return found
@@ -114,7 +123,7 @@ def resolve_rscript(
 def describe_rscript(
     module_name: str,
     module_cfg: dict | None = None,
-    preferred_envs: tuple[str, ...] = DEFAULT_R_ENVS,
+    preferred_envs: tuple[str, ...] | None = None,
 ) -> dict[str, object]:
     """Explain a :func:`resolve_rscript` result for reports and ``doctor``."""
     configured = _configured_rscript(module_cfg)
@@ -129,7 +138,8 @@ def describe_rscript(
         source = module_env_variable(module_name) if os.environ.get(module_env_variable(module_name)) else ENV_RSCRIPT
         return {"status": "ready", "path": str(from_env), "source": source}
     env_root = environment_root()
-    for env_name in preferred_envs:
+    resolved_preferred = _preferred_envs_for(module_name, preferred_envs)
+    for env_name in resolved_preferred:
         candidate = env_root / env_name / "bin" / "Rscript"
         if _usable_rscript(candidate) is not None:
             return {"status": "ready", "path": str(candidate.resolve()), "source": f"environment_root:{env_name}"}
@@ -142,10 +152,10 @@ def describe_rscript(
         "source": "not_found",
         "searched": ";".join(
             [
-                f"module_cfg.rscript",
+                "module_cfg.rscript",
                 module_env_variable(module_name),
                 ENV_RSCRIPT,
-                *[str(env_root / env / "bin" / "Rscript") for env in preferred_envs],
+                *[str(env_root / env / "bin" / "Rscript") for env in resolved_preferred],
                 "PATH:Rscript",
             ]
         ),

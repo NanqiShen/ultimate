@@ -127,6 +127,24 @@ BACKEND_REGISTRY: tuple[BackendSpec, ...] = (
         interpretation_warning="DESeq2/edgeR 结果依赖 raw counts、重复数和设计矩阵审核，不写成机制证明。",
     ),
     _backend(
+        "rnaseq.upstream.salmon_tximport",
+        "rnaseq",
+        "optional_backend",
+        "publication",
+        "Salmon transcript-to-gene tximport aggregation",
+        "Salmon quant.sf + tximport",
+        ("quant_dir", "quant_files", "gtf", "tx2gene"),
+        "ultimate-bio-r",
+        "slurm/upstream_bulk_rnaseq_salmon.sbatch",
+        ("counts_gene.tsv", "tpm_gene.tsv", "length_gene.tsv", "tximport_object.rds", "tximport_manifest.json"),
+        "Salmon M6-P1 quant.sf + GTF/tx2gene tximport aggregation -> DESeqDataSetFromTximport",
+        ("tximport 只负责将转录本 quant.sf 汇总为基因级矩阵与有效长度偏移，差异分析仍需生物学重复 DESeq2/edgeR。",),
+        production_allowed=True,
+        backend_status="fully_automatic_validated_entrypoint",
+        skip_reason="",
+        resource_profile="small_r",
+    ),
+    _backend(
         "rnaseq.upstream.nfcore_rnaseq",
         "rnaseq",
         "handoff_backend",
@@ -309,6 +327,25 @@ BACKEND_REGISTRY: tuple[BackendSpec, ...] = (
         skip_reason="",
         resource_profile="large_r",
         interpretation_warning="CNV 推断只能辅助 malignant calling，不能作为 DNA 金标准。",
+    ),
+    _backend(
+        "scrna.tumor.infercnv",
+        "scrna",
+        "optional_backend",
+        "tumor",
+        "Tumor CNV inference",
+        "inferCNV",
+        ("raw_counts_h5ad", "count_matrix", "gene_order"),
+        "ultimate-scrna-r",
+        "slurm/tumor_sc_copykat_small_validation.sbatch",
+        ("infercnv_cell_cnv_summary.tsv", "infercnv_gene_summary.tsv", "infercnv_backend_manifest.json", "infercnv_versions.tsv", "infercnv_heatmap.png"),
+        "NSCLC / public tumor raw-count h5ad guarded inferCNV execution",
+        ("inferCNV 是转录本平滑表达推断的相对 CNV，不是 DNA 金标准。",),
+        production_allowed=True,
+        backend_status="fully_automatic_validated_entrypoint",
+        skip_reason="",
+        resource_profile="large_r",
+        interpretation_warning="inferCNV 结果只能作为恶性细胞候选与克隆结构辅助证据，不能替代 DNA 测序。",
     ),
     _backend(
         "scrna.velocity.scvelo",
@@ -1128,6 +1165,8 @@ def _backend_aliases(specs: list[BackendSpec]) -> dict[str, BackendSpec]:
             tokens.update({"decoupler", "gseapy", "decoupler_gseapy", "functional.decoupler"})
         elif spec.backend_id == "scrna.tumor.copykat":
             tokens.update({"copykat", "tumor.copykat", "cnv.copykat"})
+        elif spec.backend_id == "scrna.tumor.infercnv":
+            tokens.update({"infercnv", "tumor.infercnv", "cnv.infercnv"})
         elif spec.backend_id == "scrna.velocity.scvelo":
             tokens.update({"scvelo", "velocity.scvelo"})
         elif spec.backend_id == "scrna.pseudobulk.deseq2_edger":

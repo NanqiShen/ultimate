@@ -748,6 +748,11 @@ def _run_squidpy_neighborhood(
         if not isinstance(moran, pd.DataFrame) or moran.empty:
             return None
         autocorr = moran.reset_index().rename(columns={"index": "feature_id"})
+        if "moran_i" not in autocorr.columns and "I" in autocorr.columns:
+            autocorr["moran_i"] = pd.to_numeric(autocorr["I"], errors="coerce")
+        if "moran_i" in autocorr.columns:
+            autocorr["moran_i"] = pd.to_numeric(autocorr["moran_i"], errors="coerce").fillna(0.0)
+            autocorr = autocorr.sort_values("moran_i", ascending=False).reset_index(drop=True)
         autocorr.insert(0, "backend_id", backend_id)
         autocorr["execution_mode"] = "real_squidpy_gr"
         autocorr["analysis_level"] = str(analysis_fields.get("analysis_level") or "smoke_backend")

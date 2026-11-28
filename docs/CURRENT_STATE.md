@@ -1,17 +1,18 @@
 # Ultimate 当前状态基线
 
-更新时间：2026-11-28（M1–M6 全线验收通过基线）
+更新时间：2026-11-28（M1–M6 + CopyKAT/inferCNV & Salmon tximport 集群真跑验收通过基线）
 
 ## 服务器基线
 
 - 正式代码根：`/dshare/xielab/analysisdata/TFC/shennq/ultimate`（当前合流同步至 `NanqiShen/ultimate:main`，保留集群本地未跟踪 `AGENTS.md`）
-- 运行时根：`/dshare/xielab/analysisdata/TFC/shennq/ultimate_runtime`（当前总占用约 `36G` / `500G` 预算）
-- 四套 `micromamba` 环境全部 `ready`：
+- 运行时根：`/dshare/xielab/analysisdata/TFC/shennq/ultimate_runtime`（当前总占用约 `43G` / `500G` 预算）
+- 五套 `micromamba` 环境全部 `ready`：
   - `ultimate-upstream`（`213484`：`fastp 1.4.0`、`salmon 2.12.0`、`STAR 2.7.10b`、`samtools 1.25`、`fastqc 0.13.0`、`multiqc 1.35`、`featureCounts`、`alevin-fry` + `3M-february-2018.txt`）
   - `ultimate-core`（`213485`：Python `3.11.16` + `ultimate-bioinfo 0.1.1rc1` + `lifelines`/`scipy`）
-  - `ultimate-bio-r`（`213485`：`limma`/`DESeq2`/`edgeR`/`WGCNA`/`clusterProfiler`/`fgsea`/`survival`/`survminer`）
+  - `ultimate-bio-r`（`DESeq2 1.46.0`/`edgeR 4.4.0`/`limma 3.62.1`/`tximport 1.34.0`/`fgsea 1.32.2`/`WGCNA`/`clusterProfiler`/`survival`/`survminer`）
   - `ultimate-scrna`（`213494`：`scanpy 1.11.5`、`anndata 0.12.19`、`harmonypy 2.1.0`、`squidpy 1.8.2`、`gseapy 1.3.2`、`celltypist 1.7.1`、`decoupler 2.2.0`、`liana 1.10.0`）
-  - 集群运维提示：计算节点 `node68` 存在外网 DNS 解析故障，建环境等需要拉取远端包时应加 `--exclude=node68`
+  - `ultimate-scrna-r`（`infercnv 1.22.0`、`copykat 1.2.5`、`org.Hs.eg.db 3.20.0`、`org.Mm.eg.db`、`dlm`、`MCMCpack`、`mixtools`、`transport`、`kernlab`）
+  - 集群运维提示：计算节点 `node65`/`node68` 存在外网 DNS 解析故障，建环境等需要拉取远端包时应指定 `--nodelist=node70`（或排除无外网节点）
 - GitHub Actions CI：已跑通 `hardcoded path scan`、`pytest (py3.11/py3.12)`、`wheel install smoke (py3.11/py3.12)`
 - 已完成 validation guard 标准化：`${ULTIMATE_ROOT}/audits/validation_guard_latest/validation_guard_check.tsv`
 - 验证总索引：`${ULTIMATE_ROOT}/reports/validation_index/validation_index.tsv`
@@ -74,9 +75,17 @@
   - **集群真环境 `pytest` 全量验证（`213751`，`node66`，耗时 `00:25:16`，退出码 `0:0`）**：`ultimate-core` + `ultimate-bio-r` **`629 passed, 25 skipped, 0 failed`**；`ultimate-scrna` + `pseudobulk-edger`（`SingleCellExperiment`/`edgeR`/`scanpy`/`anndata`/`h5py`）**`86 passed, 0 skipped, 0 failed`**。
   - **5 阶段公开基准 E2E 闭环实跑（`213750`，`node65`，耗时 `00:03:35`，退出码 `0:0`）**：在 `${ULTIMATE_RUNTIME_ROOT}/cache/public_data/` 就绪非患者公开基准集（`rnaseq_airway` 17,108 基因×8、`h.all.v7.5.1.symbols.gmt`、`kang18_8vs8.h5ad` 29,065 细胞 + `Immune_All_Low.pkl`、`UbiLength` 蛋白组 1,784×6、`survival::lung` 228 例），运行 `slurm/xielab_e2e_regression_suite.sbatch` 产出 `validations/xielab_e2e_20261128T093447Z/xielab_e2e_report.md`：**`ready=17, skipped=0, blocked=0, failed=0`**（真 R `DESeq2` + 离线 R `fgsea`、`CellTypist` + `paired_edgeR`、真 R `limma::lmFit+eBayes (R)`、真 `survival`、`report.html`、`validation-index`、`audit-production` 全通）。
   - 闭环修复（已合入主线并复测通过）：`bulk.py` 修复蛋白组 `limma` 结果列名映射（`feature_id`/`log2FC` → `protein_id`/`log2_abundance_delta`）并将局部 GMT 富集移至形式化 DE 后端之后执行；新增 `scripts/R/enrichment_fgsea_backend.R` 并更新 `enrichment_backend.py` 支持无 `gseapy` 时离线调用 R `fgsea` 与识别 `DESeq2` `log2FoldChange`/`stat`；`config.py:load_samples` 支持回落读取已启用模块的 `samplesheet`；修正单测假 `Rscript` 在有 `ULTIMATE_ENV_ROOT` 时的环境隔离。
+- **CopyKAT/inferCNV 真实执行与 Salmon `tximport` 全链路验收（2026-11，Slurm `213762` / `213765` / `213768`）**：
+  - **`CopyKAT v1.2.5` + `inferCNV v1.22.0` 集群实跑（`213765`，`node68`，耗时 `00:04:46`，退出码 `0:0`）**：
+    - `src/ultimate/env_router.py` 为 `tumor_sc` 优先路由 `ultimate-scrna-r`；`src/ultimate/tumor_sc_backend.py` 打通 `.h5ad` 稀疏/稠密矩阵与命名 `var.attrs["_index"]`/坐标读取并接入实跑 `inferCNV`（`scripts/R/tumor_cnv_infercnv.R`、`01_tools/validate_tumor_sc_nsclc.py`、`scrna.tumor.infercnv`）；同步修正 `spatial_backend.py` 在真实 `squidpy` 路径下的 `moran_i` 列映射。
+    - `CopyKAT` 在公开 UMI 矩阵 `exp.rawdata`（302 细胞）经 `ultimate run` 实跑 `ready`（`229 aneuploid / 73 diploid`，`ncores=4`）；`inferCNV` 在 `oligodendroglioma` 整数化矩阵（184 细胞 / 9,197 基因）实跑 `ready` 并输出 `infercnv_heatmap.png`（参照组 `Microglia/Macrophage` 平均残差 `0.030` vs 恶性组 `0.089–0.123`，`ncores=4`）；`validate_tumor_sc_nsclc.py --approve-full-cnv-backend --run-copykat --run-infercnv --ncores 4` 双后端同时 `ready`；反例确认归一化浮点矩阵被 integer count gate 明确 `blocked`、未开开关明确 `skipped`。
+  - **Salmon `tximport` 转录本→基因汇总与 `DESeqDataSetFromTximport` 实跑（`213762`，`node67`，耗时 `00:01:59`，退出码 `0:0`）**：
+    - 新增 `scripts/R/salmon_tximport.R`、`src/ultimate/tximport_backend.py`、`ultimate tximport-salmon` CLI、`rnaseq_de_backend.py`/`.R` `--tximport-rds`（`DESeqDataSetFromTximport`）、`bulk.py` 对 `salmon_quant_dir`+GTF 的前置聚合及 `slurm/upstream_bulk_rnaseq_salmon.sbatch` 可选 `TX2GENE`/`GTF` 汇总；
+    - 复用 `m6_p1` 真实 Salmon `quant.sf`（4 样本 × 80 特征）验证 `--quant-dir` 与 `--quant-files` 均产出 `counts_gene.tsv` 与 `tximport_object.rds`（`ready`）；多转录本人源测试集（300 转录本 → 160 基因）贯通 `ultimate run`（`tximport` → `DESeq2_tximport` → 本地 `fgsea`，50 个基因集 `ready`）。
+  - **更新后集群真环境 `pytest` 复测通过（`213768`，`node68`，耗时 `00:17:45`，退出码 `0:0`）**：`ultimate-core` + `ultimate-bio-r` **`637 passed, 25 skipped, 0 failed`**；`ultimate-scrna` + `ultimate-scrna-r` **`118 passed, 1 skipped, 0 failed`**。
 
 ## 下一推进点
 
-- 上一优先级 **M1–M6 及集群真环境闭环已全部完成**；下一优先级为在 `xielab compute_pro` 上以显式开关 + 小抽样完成 `CopyKAT` 首次真实执行，再扩展到 `inferCNV`，并按需补齐 Salmon `tximport` 转录本→基因汇总链路。
-- 备选方向：scATAC/Multiome fragments-level 验证、CellChat/NicheNet 通讯专项、clinical association/survival 模板。
+- 上一优先级 **CopyKAT / inferCNV 真实执行与 Salmon `tximport` 汇总链路已全部完成集群验收**；当前仍保持 `delivery_allowed=false` 与 explicit opt-in / integer count / production approval gate 纪律。
+- 备选深化方向：scATAC/Multiome fragments-level 验证、CellChat/NicheNet 通讯专项、clinical association/survival 模板。
 - 真实或较重计算继续通过 Slurm 提交，不在登录节点运行。

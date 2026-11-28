@@ -17,8 +17,8 @@
 #
 # Usage:
 #   ULTIMATE_ROOT=/dshare/xielab/analysisdata/TFC/shennq/ultimate \
-#     sbatch slurm/xielab_setup_runtime_envs.sbatch [core] [scrna] [bio-r]
-#   (no arguments builds all three)
+#     sbatch slurm/xielab_setup_runtime_envs.sbatch [core] [scrna] [bio-r] [scrna-r]
+#   (no arguments builds all four)
 
 set -euo pipefail
 
@@ -53,16 +53,18 @@ declare -A ENV_FILE=(
   [core]="envs/xielab.core.yml"
   [scrna]="envs/xielab.scrna.py.yml"
   [bio-r]="envs/xielab.bio.r.yml"
+  [scrna-r]="envs/xielab.scrna.r.yml"
 )
 declare -A ENV_NAME=(
   [core]="ultimate-core"
   [scrna]="ultimate-scrna"
   [bio-r]="ultimate-bio-r"
+  [scrna-r]="ultimate-scrna-r"
 )
 
 requested=("$@")
 if [[ ${#requested[@]} -eq 0 ]]; then
-  requested=(core scrna bio-r)
+  requested=(core scrna bio-r scrna-r)
 fi
 
 status_file="$RUNTIME_ROOT/manifests/xielab_env_build_${SLURM_JOB_ID:-manual}.tsv"
@@ -73,7 +75,7 @@ for key in "${requested[@]}"; do
   file="${ENV_FILE[$key]:-}"
   name="${ENV_NAME[$key]:-}"
   if [[ -z "$file" || -z "$name" ]]; then
-    echo "[xielab_envs] unknown environment selector: $key (expected core, scrna, bio-r)" >&2
+    echo "[xielab_envs] unknown environment selector: $key (expected core, scrna, bio-r, scrna-r)" >&2
     printf '%s\tskipped\t\tunknown_selector\n' "$key" >> "$status_file"
     overall=2
     continue
@@ -98,8 +100,28 @@ for key in "${requested[@]}"; do
         echo "[xielab_envs] FAILED installing $PROJECT_ROOT into $name; see $log" >&2
         overall=1
       fi
+    elif [[ "$key" == "scrna-r" ]]; then
+      pkg_cache="$RUNTIME_ROOT/cache/r_pkgs"
+      copykat_tar="$pkg_cache/copykat-master.tar.gz"
+      mkdir -p "$pkg_cache"
+      if [[ ! -s "$copykat_tar" ]]; then
+        curl -fsSL --retry 3 https://codeload.github.com/navinlabcode/copykat/tar.gz/refs/heads/master -o "$copykat_tar" >> "$log" 2>&1 || true
+      fi
+      if "$prefix/bin/Rscript" -e "tar <- '$copykat_tar'; if (!requireNamespace('copykat', quietly = TRUE)) { if (file.exists(tar) && file.info(tar)\$size > 1000) remotes::install_local(tar, upgrade = 'never', dependencies = NA, quiet = FALSE) else remotes::install_github('navinlabcode/copykat', upgrade = 'never', dependencies = NA, quiet = FALSE) }; stopifnot(requireNamespace('copykat', quietly = TRUE), requireNamespace('infercnv', quietly = TRUE))" >> "$log" 2>&1; then
+        printf '%s\tready\t%s\t%s\n' "$key" "$prefix" "$log" >> "$status_file"
+      else
+        printf '%s\tfailed\t%s\t%s\n' "$key" "$prefix" "$log" >> "$status_file"
+        echo "[xielab_envs] FAILED installing copykat/verifying infercnv in $name; see $log" >&2
+        overall=1
+      fi
     else
-      printf '%s\tready\t%s\t%s\n' "$key" "$prefix" "$log" >> "$status_file"
+      if [[ "$key" == "bio-r" && ! -x "$prefix/bin/Rscript" ]]; then
+        printf '%s\tfailed\t%s\t%s\n' "$key" "$prefix" "$log" >> "$status_file"
+        echo "[xielab_envs] FAILED: missing $prefix/bin/Rscript after building $name; see $log" >&2
+        overall=1
+      else
+        printf '%s\tready\t%s\t%s\n' "$key" "$prefix" "$log" >> "$status_file"
+      fi
     fi
   else
     printf '%s\tfailed\t%s\t%s\n' "$key" "$prefix" "$log" >> "$status_file"
