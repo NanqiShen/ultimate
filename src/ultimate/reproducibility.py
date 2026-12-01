@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import platform
+import shlex
 import shutil
 import stat
 import subprocess
@@ -23,6 +24,12 @@ DEFAULT_CHECKSUM_MAX_BYTES = 256 * 1024 * 1024
 INPUT_PATH_KEYS = (
     "samplesheet",
     "input_matrix",
+    "input_h5ad",
+    "salmon_quant_dir",
+    "quant_dir",
+    "gtf",
+    "tx2gene",
+    "gene_order",
     "input_path",
     "clinical_table",
     "signature_matrix",
@@ -55,7 +62,11 @@ def export_reproducible_package(run_dir: Path, *, checksum_max_bytes: int = DEFA
     samplesheet = _copy_samplesheet(manifest, package_dir)
     software_versions = _write_software_versions(package_dir / "software_versions.tsv")
     input_checksums = _write_input_checksums(manifest, package_dir / "input_checksums.tsv", checksum_max_bytes=checksum_max_bytes)
-    rerun_script = _write_rerun_script(package_dir / "rerun.sh", run_dir=run_dir, config_path=config_snapshot or (run_dir / "config_snapshot.yaml"))
+    rerun_script = _write_rerun_script(
+        package_dir / "rerun.sh", run_dir=run_dir,
+        config_path=config_snapshot or (run_dir / "config_snapshot.yaml"),
+        requires_approval=manifest.get("analysis_level") == "production_backend",
+    )
     readme = _write_repro_readme(
         package_dir / "README.md",
         run_dir=run_dir,
@@ -234,6 +245,9 @@ def _collect_input_paths(config: dict[str, Any]) -> list[tuple[str, Any]]:
     samples = config.get("samples")
     if isinstance(samples, dict) and samples.get("samplesheet"):
         rows.append(("samples.samplesheet", samples["samplesheet"]))
+    gmt = (config.get("resources") or {}).get("msigdb")
+    if isinstance(gmt, str):
+        rows.append(("resources.msigdb", gmt))
     request = config.get("analysis_request")
     if isinstance(request, str):
         rows.append(("analysis_request", request))
@@ -242,7 +256,12 @@ def _collect_input_paths(config: dict[str, Any]) -> list[tuple[str, Any]]:
             continue
         for key in INPUT_PATH_KEYS:
             if module_cfg.get(key):
-                rows.append((f"modules.{module_name}.{key}", module_cfg[key]))
+                value = module_cfg[key]
+                qualified = f"modules.{module_name}.{key}"
+                rows.append((qualified, value))
+                if key in {"salmon_quant_dir", "quant_dir"}:
+                    for quant in sorted(Path(str(value)).glob("*/quant.sf")):
+                        rows.append((f"{qualified}.{quant.parent.name}", quant))
         raw_cfg = module_cfg.get("raw")
         if isinstance(raw_cfg, dict):
             for key in INPUT_PATH_KEYS:
@@ -276,15 +295,27 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _write_rerun_script(path: Path, *, run_dir: Path, config_path: Path | None) -> Path:
-    config_value = str(config_path or (run_dir / "config_snapshot.yaml"))
+def _write_rerun_script(
+    path: Path, *, run_dir: Path, config_path: Path, requires_approval: bool,
+) -> Path:
+    config_value = shlex.quote(str(config_path))
     code_root = Path(__file__).resolve().parents[2]
     env_root = environment_root(code_root)
+    approval_check = """
+  if [ -z "${ULTIMATE_RERUN_APPROVAL:-}" ]; then
+    echo "Set ULTIMATE_RERUN_APPROVAL to an approval JSON bound to the config snapshot and output directory." >&2
+    exit 5
+  fi
+  run_args+=(--production-approval "$ULTIMATE_RERUN_APPROVAL")""" if requires_approval else ""
     content = f"""#!/usr/bin/env bash
 set -euo pipefail
 
-RUN_DIR="{run_dir}"
-CONFIG_PATH="{config_value}"
+RUN_DIR={shlex.quote(str(run_dir))}
+SCRIPT_DIR="$(cd -- "$(dirname -- "${{BASH_SOURCE[0]}}")" && pwd)"
+CONFIG_PATH="$SCRIPT_DIR/config_snapshot.yaml"
+if [ ! -f "$CONFIG_PATH" ]; then
+  CONFIG_PATH={config_value}
+fi
 PROJECT_ROOT="${{ULTIMATE_ROOT:-{code_root}}}"
 ENV_ROOT="${{ULTIMATE_ENV_ROOT:-{env_root}}}"
 ENV_PREFIX="${{ULTIMATE_ENV:-$ENV_ROOT/ultimate-core}}"
@@ -332,7 +363,8 @@ elif [ "$MODE" = "full" ]; then
     echo "Full rerun requires ULTIMATE_ALLOW_OVERWRITE=1 inside the Slurm job." >&2
     exit 4
   fi
-  python -m ultimate.cli run --config "$CONFIG_PATH"
+  run_args=(--config "$CONFIG_PATH"){approval_check}
+  python -m ultimate.cli run "${{run_args[@]}}"
 else
   echo "Usage: $0 [report|full]" >&2
   exit 2
@@ -370,6 +402,8 @@ def _write_repro_readme(
         "",
         "Full rerun is blocked outside Slurm to avoid heavy recomputation on a login node.",
     ]
+    if manifest.get("analysis_level") == "production_backend":
+        lines.append("Production reruns require `ULTIMATE_RERUN_APPROVAL`, an approval JSON bound to the config snapshot and the configured output directory.")
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return path
 

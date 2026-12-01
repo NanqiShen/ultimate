@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import base64
 import json
+import mimetypes
+import re
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -9,6 +11,8 @@ from typing import Any
 import pandas as pd
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 
+
+_INTERNAL_PATH = re.compile(r"(?<![\w/])/(?:dshare|shared|dhome|Users|home|tmp|private|var/folders)(?:/[^\s<>\"']*)?")
 
 TEMPLATE_DIR = Path(__file__).resolve().parent / "templates"
 
@@ -33,7 +37,7 @@ def build_report(run_dir: Path) -> dict[str, Any]:
         "summary": _build_summary(manifest, module_visuals),
         "embed_images": bool((manifest.get("report") or {}).get("embed_images", False)),
     }
-    html = _render("report.html.j2", context)
+    html = _render("report.html.j2", context, run_dir=run_dir)
     methods = _render("methods.md.j2", context)
     html_path = reports_dir / "report.html"
     methods_path = reports_dir / "methods.md"
@@ -42,6 +46,7 @@ def build_report(run_dir: Path) -> dict[str, Any]:
     methods_path.write_text(methods, encoding="utf-8")
     report_manifest = {
         "generated_at": context["generated_at"],
+        "embed_images": context["embed_images"],
         "html_report": str(html_path),
         "methods_md": str(methods_path),
         "source_manifest": str(manifest_path),
@@ -52,10 +57,17 @@ def build_report(run_dir: Path) -> dict[str, Any]:
     return report_manifest
 
 
-def _render(template_name: str, context: dict[str, Any]) -> str:
+def _render(template_name: str, context: dict[str, Any], *, run_dir: Path | None = None) -> str:
+    def redact(value: Any) -> Any:
+        if run_dir is None or not isinstance(value, str) or value.startswith("data:"):
+            return value
+        value = value.replace(f"{run_dir}/", "").replace(str(run_dir), "[run directory]")
+        return _INTERNAL_PATH.sub("[internal path]", value)
+
     environment = Environment(
         loader=FileSystemLoader(str(TEMPLATE_DIR)),
         autoescape=select_autoescape(enabled_extensions=("html", "xml")),
+        finalize=redact,
         trim_blocks=True,
         lstrip_blocks=True,
     )
@@ -86,6 +98,7 @@ TOP_TABLE_KEYS = (
     "differential_results", "de_results", "limma_de_results", "dmp_limma_results",
     "qc_metrics", "survival_results", "pseudobulk_de_results", "marker_genes",
     "enrichment_results", "clinical_feature_associations",
+    "copykat_predictions", "infercnv_cell_cnv_summary",
 )
 
 
@@ -141,12 +154,16 @@ def _read_top_table(path: Path) -> list[dict[str, str]]:
 
 
 def _data_uri(path: Path) -> str:
-    mime = "image/png" if path.suffix.lower() == ".png" else "image/svg+xml" if path.suffix.lower() == ".svg" else "application/octet-stream"
+    mime = mimetypes.guess_type(path.name)[0]
+    if not mime or not mime.startswith("image/"):
+        return ""
     try:
-        encoded = base64.b64encode(path.read_bytes()).decode("ascii")
+        payload = path.read_bytes()
     except OSError:
         return ""
-    return f"data:{mime};base64,{encoded}"
+    if not payload:
+        return ""
+    return f"data:{mime};base64,{base64.b64encode(payload).decode('ascii')}"
 
 
 def _load_module_visuals(manifest: dict[str, Any], run_dir: Path) -> dict[str, dict[str, Any]]:

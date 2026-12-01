@@ -33,12 +33,15 @@ def test_cli_init_preflight_run(tmp_path: Path) -> None:
     result = runner.invoke(main, ["init-project", "--type", "rnaseq", "--output-dir", str(project_dir), "--demo-data"])
     assert result.exit_code == 0, result.output
     config_path = project_dir / "config" / "project.yaml"
+    config_path.write_text(config_path.read_text().replace("report:\n", "report:\n  embed_images: true\n"))
     result = runner.invoke(main, ["preflight", "--config", str(config_path)])
     assert result.exit_code == 0, result.output
     result = runner.invoke(main, ["run", "--config", str(config_path)])
     assert result.exit_code == 0, result.output
     run_dir = project_dir / "runs" / "cli_demo"
-    assert (run_dir / "run_manifest.json").exists()
+    assert json.loads((run_dir / "run_manifest.json").read_text())["report"]["embed_images"] is True
+    report = run_dir / "reports/report.html"
+    assert 'src="data:image/png;base64,' in report.read_text()
     result = runner.invoke(main, ["export-repro", "--run-dir", str(run_dir)])
     assert result.exit_code == 0, result.output
     assert (run_dir / "reproducible_code" / "README.md").exists()
@@ -50,6 +53,7 @@ def test_cli_init_preflight_run(tmp_path: Path) -> None:
         timeout=60,
     )
     assert completed.returncode == 0, completed.stderr
+    assert 'src="data:image/png;base64,' in report.read_text()
 
 
 def test_cli_prepare_intake(tmp_path: Path) -> None:
@@ -175,3 +179,31 @@ def test_cli_run_accepts_production_approval(tmp_path: Path) -> None:
     assert result.exit_code == 0, result.output
     payload = json.loads(result.output)
     assert payload["production_approval"]["approved"] is True
+
+
+def test_production_repro_rerun_keeps_approval_bound_to_config(tmp_path: Path) -> None:
+    from ultimate.reproducibility import _write_rerun_script
+
+    config = tmp_path / "config_snapshot.yaml"
+    config.touch()
+    script = _write_rerun_script(
+        tmp_path / "rerun.sh", run_dir=tmp_path, config_path=config, requires_approval=True,
+    )
+    env = {"PATH": "/usr/bin:/bin", "SLURM_JOB_ID": "test", "ULTIMATE_ALLOW_OVERWRITE": "1"}
+    blocked = subprocess.run([str(script), "full"], env=env, capture_output=True, text=True)
+    assert blocked.returncode == 5
+    assert "approval JSON bound to the config snapshot" in blocked.stderr
+
+    python = tmp_path / "bin" / "python"
+    python.parent.mkdir()
+    python.write_text('#!/bin/bash\nfor arg; do printf "%s\\n" "$arg"; done\n')
+    python.chmod(0o700)
+    approval = tmp_path / "rerun approval.json"
+    rerun = subprocess.run(
+        [str(script), "full"], cwd=tmp_path.parent, capture_output=True, text=True,
+        env={**env, "ULTIMATE_ENV": str(tmp_path), "ULTIMATE_RERUN_APPROVAL": str(approval)},
+        check=True,
+    )
+    assert rerun.stdout.splitlines() == [
+        "-m", "ultimate.cli", "run", "--config", str(config), "--production-approval", str(approval),
+    ]

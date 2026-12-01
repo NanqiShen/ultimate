@@ -174,6 +174,7 @@ def _run_pipeline(
             "platform": platform.platform(),
         },
         "preflight": preflight,
+        "report": {"embed_images": bool(config.get("report", {}).get("embed_images", False))},
         "figure_style": active_style,
         "figure_options": active_figure_options,
         "figure_qc": figure_qc,
