@@ -1,11 +1,11 @@
 # Ultimate 当前状态基线
 
-更新时间：2026-11-28（M1–M6 + CopyKAT/inferCNV & Salmon tximport 集群真跑验收通过基线）
+更新时间：2026-12-01（M1–M6、内部订单演练和七阶段 XieLab E2E）
 
 ## 服务器基线
 
 - 正式代码根：`/dshare/xielab/analysisdata/TFC/shennq/ultimate`（当前合流同步至 `NanqiShen/ultimate:main`，保留集群本地未跟踪 `AGENTS.md`）
-- 运行时根：`/dshare/xielab/analysisdata/TFC/shennq/ultimate_runtime`（当前总占用约 `43G` / `500G` 预算）
+- 运行时根：`/dshare/xielab/analysisdata/TFC/shennq/ultimate_runtime`（2026-11 基线总占用约 `43G`，预算 `500G`）
 - 五套 `micromamba` 环境全部 `ready`：
   - `ultimate-upstream`（`213484`：`fastp 1.4.0`、`salmon 2.12.0`、`STAR 2.7.10b`、`samtools 1.25`、`fastqc 0.13.0`、`multiqc 1.35`、`featureCounts`、`alevin-fry` + `3M-february-2018.txt`）
   - `ultimate-core`（`213485`：Python `3.11.16` + `ultimate-bioinfo 0.1.1rc1` + `lifelines`/`scipy`）
@@ -73,7 +73,7 @@
   - P0：`expected_import_project.yaml` 与 `run_manifest.json` 公共 CLI 闭环及多样本独立校验、三元组 SHA-256 绑定与 4 类反例回归全部通过；
   - P1：在 `xielab compute_pro` 完成 Bulk Salmon（`213488` → `213490`，80 特征 × 4 样本）与 scRNA STARsolo（`213489` → `213491`，`SC_S1` 80×125 与 `SC_S2` 80×40）全链路实跑，并由 `ultimate check-upstream-acceptance` 输出 `status=pass`，结果记录于 `deliverables/m6/M6_ACCEPTANCE.json`；
   - **集群真环境 `pytest` 全量验证（`213751`，`node66`，耗时 `00:25:16`，退出码 `0:0`）**：`ultimate-core` + `ultimate-bio-r` **`629 passed, 25 skipped, 0 failed`**；`ultimate-scrna` + `pseudobulk-edger`（`SingleCellExperiment`/`edgeR`/`scanpy`/`anndata`/`h5py`）**`86 passed, 0 skipped, 0 failed`**。
-  - **5 阶段公开基准 E2E 闭环实跑（`213750`，`node65`，耗时 `00:03:35`，退出码 `0:0`）**：在 `${ULTIMATE_RUNTIME_ROOT}/cache/public_data/` 就绪非患者公开基准集（`rnaseq_airway` 17,108 基因×8、`h.all.v7.5.1.symbols.gmt`、`kang18_8vs8.h5ad` 29,065 细胞 + `Immune_All_Low.pkl`、`UbiLength` 蛋白组 1,784×6、`survival::lung` 228 例），运行 `slurm/xielab_e2e_regression_suite.sbatch` 产出 `validations/xielab_e2e_20261128T093447Z/xielab_e2e_report.md`：**`ready=17, skipped=0, blocked=0, failed=0`**（真 R `DESeq2` + 离线 R `fgsea`、`CellTypist` + `paired_edgeR`、真 R `limma::lmFit+eBayes (R)`、真 `survival`、`report.html`、`validation-index`、`audit-production` 全通）。
+  - **5 阶段公开基准 E2E 闭环实跑（`213750`，`node65`，耗时 `00:03:35`，退出码 `0:0`）**：在 `${ULTIMATE_RUNTIME_ROOT}/cache/public_data/` 就绪公开基准集（`rnaseq_airway` 17,108 基因×8、`h.all.v7.5.1.symbols.gmt`、`kang18_8vs8.h5ad` 29,065 细胞 + `Immune_All_Low.pkl`、`UbiLength` 蛋白组 1,784×6、`survival::lung` 228 例），运行 `slurm/xielab_e2e_regression_suite.sbatch` 产出 `validations/xielab_e2e_20261128T093447Z/xielab_e2e_report.md`：**`ready=17, skipped=0, blocked=0, failed=0`**（真 R `DESeq2` + 离线 R `fgsea`、`CellTypist` + `paired_edgeR`、真 R `limma::lmFit+eBayes (R)`、真 `survival`、`report.html`、`validation-index`、`audit-production` 全通）。
   - 闭环修复（已合入主线并复测通过）：`bulk.py` 修复蛋白组 `limma` 结果列名映射（`feature_id`/`log2FC` → `protein_id`/`log2_abundance_delta`）并将局部 GMT 富集移至形式化 DE 后端之后执行；新增 `scripts/R/enrichment_fgsea_backend.R` 并更新 `enrichment_backend.py` 支持无 `gseapy` 时离线调用 R `fgsea` 与识别 `DESeq2` `log2FoldChange`/`stat`；`config.py:load_samples` 支持回落读取已启用模块的 `samplesheet`；修正单测假 `Rscript` 在有 `ULTIMATE_ENV_ROOT` 时的环境隔离。
 - **CopyKAT/inferCNV 真实执行与 Salmon `tximport` 全链路验收（2026-11，Slurm `213762` / `213765` / `213768`）**：
   - **`CopyKAT v1.2.5` + `inferCNV v1.22.0` 集群实跑（`213765`，`node68`，耗时 `00:04:46`，退出码 `0:0`）**：
@@ -83,6 +83,43 @@
     - 新增 `scripts/R/salmon_tximport.R`、`src/ultimate/tximport_backend.py`、`ultimate tximport-salmon` CLI、`rnaseq_de_backend.py`/`.R` `--tximport-rds`（`DESeqDataSetFromTximport`）、`bulk.py` 对 `salmon_quant_dir`+GTF 的前置聚合及 `slurm/upstream_bulk_rnaseq_salmon.sbatch` 可选 `TX2GENE`/`GTF` 汇总；
     - 复用 `m6_p1` 真实 Salmon `quant.sf`（4 样本 × 80 特征）验证 `--quant-dir` 与 `--quant-files` 均产出 `counts_gene.tsv` 与 `tximport_object.rds`（`ready`）；多转录本人源测试集（300 转录本 → 160 基因）贯通 `ultimate run`（`tximport` → `DESeq2_tximport` → 本地 `fgsea`，50 个基因集 `ready`）。
   - **更新后集群真环境 `pytest` 复测通过（`213768`，`node68`，耗时 `00:17:45`，退出码 `0:0`）**：`ultimate-core` + `ultimate-bio-r` **`637 passed, 25 skipped, 0 failed`**；`ultimate-scrna` + `ultimate-scrna-r` **`118 passed, 1 skipped, 0 failed`**。
+
+## 2026-12-01 内部订单演练与常态回归
+
+- **Bulk 订单**：Slurm `213801`（`node69`，`00:01:04`，退出码 `0:0`）在
+  `validations/order_rehearsal_20261201T111842Z_213801/` 完成。安装环境为
+  `ultimate-core` 与 `ultimate-bio-r`，使用合成多转录本定量。已验证
+  `counts_gene.tsv`、`tximport_object.rds`、`DESeq2_tximport` 和 R `fgsea`。
+  待审批模板阻断生产运行，`validated_backend` 的 `delivery_allowed=false`。
+  内部审批通过后 `delivery-check` 为 `ready`（61 项通过、0 项失败）。
+  原始报告、客户包报告与 `rerun.sh report` 重建报告各验证了 8 张可解码的内嵌 PNG。
+  `order-readiness` 生成 22 模块矩阵，RNA-seq 为 `order_ready_customer_rehearsed`。
+- **肿瘤单细胞订单**：Slurm `213804`（`node71`，`00:05:50`，退出码 `0:0`）在
+  `validations/order_rehearsal_20261201T112043Z_213804/` 完成。用 Slurm `213803` 从
+  scMixology 公开培养细胞系构建 240 细胞 × 15,800 基因的计数输入。
+  `validated_backend` 实跑两个 CNV 后端并保持 `delivery_allowed=false`。
+  待审批模板阻断生产运行。内部审批后两个引擎均为 `ready`，
+  输出 `infercnv_heatmap.png`，`delivery-check` 61 项通过、0 项失败。
+  原始、客户包和重建报告各验证了 5 张可解码的内嵌 PNG。浮点反例对两个后端都返回
+  `blocked`。`order-readiness` 生成 22 模块矩阵。
+- **独立复现**：Slurm `213807`（`node68`，`00:02:55`，退出码 `0:0`）在
+  `validations/order_repro_replay_213807/` 实际执行两单的 `rerun.sh full`。
+  两份配置快照只调整运行标识、审批和输出位置。新输出两单均通过 `delivery-check`，
+  并复核后端和内嵌图表。
+- **常态 E2E**：Slurm `213802`（`node68`，`00:04:40`，退出码 `0:0`）生成
+  `validations/xielab_e2e_20261201T111842Z/xielab_e2e_report.md`。
+  `ready=19, skipped=0, blocked=0, failed=0`。第 3 阶段实际运行 CellTypist、
+  Harmony 与配对 edgeR 回归。第 6 阶段验证 Salmon/tximport/DESeq2_tximport/fgsea。
+  第 7 阶段使用合成矩阵实跑 CopyKAT 与 inferCNV，验证 `infercnv_heatmap.png`，
+  并验证两个后端都拒绝非整数计数。单细胞与生存默认输入使用合成数据。
+- **回归测试**：本地 Python 3.12 全量 `627 passed, 30 skipped, 0 failed`（`00:06:10`）。
+  集群核心全量 Slurm `213805`（`node69`，`00:13:22`，退出码 `0:0`）为
+  `639 passed, 25 skipped, 0 failed`。
+  集群单细胞、肿瘤、空间及 tximport 套件 Slurm `213806`（`node70`，`00:04:33`，
+  退出码 `0:0`）为 `129 passed, 1 skipped, 0 failed`。
+- **旧环境排查**：本地与集群代码仓的 `src/`、`slurm/`、`01_tools/`、`docs/`、
+  `tests/` 扫描零命中。集群历史验证脚本仍引用三个旧环境，按顺序分别命中
+  8、2、28 个脚本文件。三个旧目录均保留，五套在用环境保留，未产生删除前后空间差值。
 
 ## 下一推进点
 

@@ -15,7 +15,7 @@
 - 禁止把项目或环境建在 `/dshare/dhome`（家目录配额小且不被备份）。
 - 登录节点只做轻量检查（`ultimate doctor`、`handoff-check`、`preflight`），重计算一律 `sbatch`。
 
-## 2. 环境矩阵（4 套）
+## 2. 环境矩阵（5 套）
 
 所有环境由 `$ULTIMATE_RUNTIME_ROOT/micromamba/bin/micromamba` 创建，落在 `$ULTIMATE_RUNTIME_ROOT/envs/`：
 
@@ -23,7 +23,8 @@
 | --- | --- | --- | --- |
 | `ultimate-core` | `envs/xielab.core.yml` | 主流程 / CLI / 轻量统计 | python 3.11、numpy/pandas/scipy/matplotlib、lifelines、r-base、limma/DESeq2/edgeR、r-survival |
 | `ultimate-scrna` | `envs/xielab.scrna.py.yml` | 单细胞 | scanpy、anndata、harmonypy、celltypist、scrublet、leidenalg、squidpy、gseapy、decoupler、liana |
-| `ultimate-bio-r` | `envs/xielab.bio.r.yml` | R 生物信息后端 | limma、DESeq2、edgeR、clusterProfiler、fgsea、WGCNA、survival、survminer |
+| `ultimate-bio-r` | `envs/xielab.bio.r.yml` | R 生物信息后端 | limma、DESeq2、edgeR、tximport、clusterProfiler、fgsea、WGCNA、survival、survminer |
+| `ultimate-scrna-r` | `envs/xielab.scrna.r.yml` | 肿瘤单细胞 CNV | R 4.4、CopyKAT 1.2.5、inferCNV 1.22.0、org.Hs.eg.db 3.20.0、org.Mm.eg.db |
 | `ultimate-upstream` | `envs/xielab.upstream.yml` | 开源上游定量 | fastqc、multiqc、fastp、salmon、star、subread、samtools、alevin-fry |
 
 ### 环境解析顺序
@@ -39,16 +40,18 @@
 ### 建环境（人工提交，不自动执行）
 
 ```bash
-# 3 套运行时环境（core / scrna / bio-r）
+# 4 套分析环境（core / scrna / bio-r / scrna-r）
 ULTIMATE_ROOT=/dshare/xielab/analysisdata/TFC/shennq/ultimate \
-  sbatch --account=xielab --partition=compute_pro --qos=normal \
-  slurm/xielab_setup_runtime_envs.sbatch core scrna bio-r
+  sbatch --account=xielab --partition=compute_pro --qos=normal --nodelist=node70 \
+  slurm/xielab_setup_runtime_envs.sbatch core scrna bio-r scrna-r
 
 # 开源上游环境（fastp/salmon/STAR/...）
 ULTIMATE_ROOT=/dshare/xielab/analysisdata/TFC/shennq/ultimate \
-  sbatch --account=xielab --partition=compute_pro --qos=normal \
+  sbatch --account=xielab --partition=compute_pro --qos=normal --nodelist=node70 \
   slurm/xielab_setup_upstream_env.sbatch
 ```
+
+`node65` 和 `node68` 无法解析外网域名。需要联网拉包的建环境作业指定 `--nodelist=node70`，离线分析作业可由 Slurm 调度到任意符合条件的节点。
 
 ## 3. Slurm 参数（固定）
 
@@ -85,11 +88,11 @@ sbatch jobs/<job_id>/config/upstream/run_upstream.sbatch
 
 ## 5. 存储维护规范（500 GB 预算）
 
-运行时根可用空间按 500 GB 规划，超限前必须清理：
+运行时根总预算为 500 GB。2026-11 基线约 43 GiB。旧环境须先核查仓库和集群脚本引用，再决定是否清理。
 
 | 目录 | 建议上限 | 清理策略 |
 | --- | --- | --- |
-| `envs/` | 120 GB | 只保留 4 套在用环境；旧版环境确认无引用后 `micromamba env remove -p` |
+| `envs/` | 120 GB | 只保留 5 套在用环境；旧版环境确认无引用后 `micromamba env remove -p` |
 | `cache/`（含 `public_data/`、`conda_pkgs/`、`nextflow/`） | 200 GB | 按访问时间清理；`conda_pkgs` 可安全删除后重下 |
 | `validations/` | 120 GB | 保留最近 3 次 `xielab_e2e_*`；其余归档为报告后删除中间产物 |
 | `logs/` | 20 GB | 保留 90 天，按 job id 轮转 |
@@ -110,12 +113,12 @@ ULTIMATE_ROOT=/dshare/xielab/analysisdata/TFC/shennq/ultimate \
   slurm/xielab_e2e_regression_suite.sbatch
 ```
 
-套件在 `$ULTIMATE_RUNTIME_ROOT/validations/xielab_e2e_<timestamp>/` 下串联 doctor → bulk RNA-seq → scRNA → 蛋白/生存 → validation-index/audit-production，并输出中文报告 `xielab_e2e_report.md`。
+套件在 `$ULTIMATE_RUNTIME_ROOT/validations/xielab_e2e_<timestamp>/` 下串联 doctor → bulk RNA-seq → scRNA → 蛋白/生存 → validation-index/audit-production → Salmon/tximport/DESeq2_tximport → CopyKAT/inferCNV 与整数门禁反例，并输出中文报告 `xielab_e2e_report.md`。
 
 判定规则（M6 起为严格契约）：
 - 任一阶段不是 `ready`（含 `failed` / `blocked` / `skipped`）→ 套件**退出非 0**。
   仅在刻意演练时可用 `ULTIMATE_E2E_ALLOW_SKIP=1` 临时放行。
-- 该五阶段套件只是**辅助回归**，M6 的最终判据是独立严格验收器：
+- 该七阶段套件只是**辅助回归**，M6 的最终判据是独立严格验收器：
 
 ```bash
 ultimate check-upstream-acceptance \
@@ -135,3 +138,47 @@ feature/barcode 数相符、以及**下游确实消费了本次产物**。任一
   分析前需先做转录本→基因汇总。
 - `--route starsolo` 输出的是 **STARsolo UMI 计数**（非负整数），格式为标准 10x
   `filtered/matrix.mtx(.gz)`。
+
+### Salmon 基因级汇总与肿瘤单细胞 CNV
+
+```bash
+ultimate tximport-salmon --quant-dir "$QUANT_DIR" --gtf "$GTF" \
+  --output-dir "$OUTPUT_DIR" \
+  --rscript "$ULTIMATE_RUNTIME_ROOT/envs/ultimate-bio-r/bin/Rscript"
+```
+
+Salmon 的 `quant.sf` 与 GTF 需使用一致的转录本 ID。保留 `counts_gene.tsv` 和
+`tximport_object.rds`，并从 `de_backend_status.tsv` 确认 `backend_method=DESeq2_tximport`。
+
+肿瘤单细胞在 `modules.tumor_sc` 中显式启用 `run_copykat` 和 `run_infercnv`。
+三层闸分别检查分析级别（生产运行另需路径匹配的审批）、显式启用开关和非负整数计数。
+通过 `ULTIMATE_R_ENV_TUMOR_SC` 可指定 `ultimate-scrna-r/bin/Rscript`。
+按 Slurm CPU 分配设置 `ultimate run --threads`，两套 R 后端由统一线程预算传入
+`--ncores`。检查两份后端状态表和 `infercnv_heatmap.png`，并保留表达推断的解释边界。
+
+常态回归从源码检出目录提交。CellTypist 使用
+`cache/public_data/scrna/Immune_All_Low.pkl`，可通过 `ULTIMATE_E2E_CELLTYPIST_MODEL`
+指向已经审核的离线模型。第 3 阶段执行 CellTypist、Harmony 和配对 edgeR 回归。
+第 6 阶段使用 `validations/tximport_real/multi_isoform_e2e/` 中的合成多转录本 Salmon
+定量、GTF 和样本表。第 7 阶段生成整数和浮点合成单细胞矩阵，分别验证两个真实引擎和
+整数计数门禁。合成 CNV 使用 `smoke_backend`。
+
+### 内部订单演练
+
+```bash
+sbatch slurm/xielab_order_rehearsal.sbatch --module rnaseq
+sbatch slurm/xielab_order_rehearsal.sbatch --module tumor_sc \
+  --cell-line-input "$ULTIMATE_RUNTIME_ROOT/cache/public_data/sc_mixology/fixture_v1/sc_mixology_10x.h5ad"
+```
+
+肿瘤单使用 scMixology 公开培养细胞系。准备数据时，先取得上游
+`sc_10x.count.csv.gz` 和 `sc_10x.metadata.csv.gz`，再在 Slurm 中用
+`ultimate-scrna/bin/python scripts/prepare_xielab_cellline_fixture.py <source_dir> <output_dir>
+--rscript <ultimate-scrna-r/bin/Rscript>` 核验归档 SHA-256 并转换成小型 H5AD。
+H1975 为培养癌细胞系参照，CNV 表达结果仅表示相对于该参照的差异。
+[scMixology 数据来源](https://github.com/LuyiTian/sc_mixology)
+
+两单审批使用 `delivery_scope=internal_rehearsal`。重跑脚本可在原运行目录重建报告。
+肿瘤单执行复现脚本时，设置 `ULTIMATE_ENV="$ULTIMATE_RUNTIME_ROOT/envs/ultimate-scrna"`。
+生产全量重跑另外要求 Slurm、`ULTIMATE_ALLOW_OVERWRITE=1`，以及
+`ULTIMATE_RERUN_APPROVAL` 指向与配置快照和输出目录匹配的审批 JSON。

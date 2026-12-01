@@ -286,10 +286,15 @@ def test_report_embed_images_uses_base64(tmp_path: Path):
     manifest_path = run_dir / "run_manifest.json"
     payload = json.loads(manifest_path.read_text(encoding="utf-8"))
     payload["report"] = {"embed_images": True}
+    payload["advanced_backend_execution"]["table"] = "/dshare/internal/backend.tsv"
+    payload["reproducible_command"] = "ultimate run --config /Users/operator/project.yaml"
+    payload["modules"][0]["limitations"] = ["Diagnostic file at /tmp/private-stage/trace.txt"]
     manifest_path.write_text(json.dumps(payload), encoding="utf-8")
     build_report(run_dir)
     html = (run_dir / "reports" / "report.html").read_text(encoding="utf-8")
     assert 'src="data:image/png;base64,' in html
+    assert all(path not in html for path in ("/dshare/", "/Users/", "/tmp/", str(run_dir)))
+    assert "[internal path]" in html
 
 
 def test_customer_package_rewrites_image_paths_and_sanitizes(tmp_path: Path):

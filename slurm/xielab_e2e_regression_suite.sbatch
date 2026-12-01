@@ -19,10 +19,12 @@
 #   1. ultimate doctor (core + per-modality diagnostics)
 #   2. bulk RNA-seq : real count matrix -> R DESeq2/edgeR -> local GMT enrichment
 #                     -> customer-package -> delivery-check
-#   3. scRNA-seq    : public 10x (PBMC/Kang18) -> full-gene retention -> CellTypist
+#   3. scRNA-seq    : synthetic single-cell count fixture -> full-gene retention -> CellTypist
 #                     -> multi-sample/paired edgeR pseudobulk DE -> batch correction smoke
 #   4. proteomics / clinical survival : real limma + real KM/Cox + report.html render check
-#   5. refresh validation-index and audit-production, write xielab_e2e_report.md
+#   5. refresh validation-index and audit-production
+#   6. Salmon quant -> tximport -> DESeq2_tximport -> fgsea
+#   7. CopyKAT + inferCNV -> heatmap and fractional-count rejection
 #
 # Raw FASTQ/data under /dshare/xielab/rawdata is strictly read-only; nothing here
 # ever writes there, and no proxy or network download is configured.
@@ -37,6 +39,7 @@ fi
 RUNTIME_ROOT="${ULTIMATE_RUNTIME_ROOT:-$(dirname -- "$PROJECT_ROOT")/ultimate_runtime}"
 export ULTIMATE_RUNTIME_ROOT="$RUNTIME_ROOT"
 ENV_ROOT="${ULTIMATE_ENV_ROOT:-$RUNTIME_ROOT/envs}"
+export ULTIMATE_ENV_ROOT="$ENV_ROOT"
 CORE_ENV="${ULTIMATE_CORE_ENV:-$ENV_ROOT/ultimate-core}"
 BIO_R_ENV="${ULTIMATE_BIO_R_ENV:-$ENV_ROOT/ultimate-bio-r}"
 SCRN_ENV="${ULTIMATE_SCRNA_ENV:-$ENV_ROOT/ultimate-scrna}"
@@ -46,6 +49,7 @@ THREADS="${SLURM_CPUS_PER_TASK:-16}"
 export ULTIMATE_THREADS="$THREADS"
 export OMP_NUM_THREADS="$THREADS"
 export MKL_NUM_THREADS="$THREADS"
+export PYTHONOPTIMIZE=0
 
 STAMP="${ULTIMATE_E2E_STAMP:-$(date -u +%Y%m%dT%H%M%SZ)}"
 E2E_DIR="$RUNTIME_ROOT/validations/xielab_e2e_${STAMP}"
@@ -175,11 +179,21 @@ fi
 
 # ---------------------------------------------------------------- stage 3
 echo "[xielab_e2e] stage 3: scRNA-seq (CellTypist + paired edgeR + batch smoke)"
-SCRNA_INPUT="${ULTIMATE_E2E_SCRNA_INPUT:-$REFERENCE_ROOT/public_data/scrna/kang18_8vs8.h5ad}"
 SCRNA_DIR="$WORK/scrna"
 mkdir -p "$SCRNA_DIR"
-if [[ -f "$SCRNA_INPUT" && -x "$SCRN_ENV/bin/python" ]]; then
-  if "$SCRN_ENV/bin/python" - "$SCRNA_INPUT" "$SCRNA_DIR/run" "$THREADS" "${ULTIMATE_E2E_CELLTYPIST_MODEL:-}" <<'PY' > "$LOGS/03_scrna.log" 2>&1
+SCRNA_INPUT="${ULTIMATE_E2E_SCRNA_INPUT:-$SCRNA_DIR/synthetic_integer.h5ad}"
+if [[ -z "${ULTIMATE_E2E_SCRNA_INPUT:-}" && -x "$SCRN_ENV/bin/python" ]]; then
+  "$SCRN_ENV/bin/python" - "$PROJECT_ROOT/scripts" "$SCRNA_DIR" "$ENV_ROOT/ultimate-scrna-r/bin/Rscript" <<'PYGEN' > "$LOGS/03_fixture.log" 2>&1 || true
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from xielab_order_rehearsal import tumor_fixture
+tumor_fixture(Path(sys.argv[2]), Path(sys.argv[3]))
+PYGEN
+fi
+CT_MODEL="${ULTIMATE_E2E_CELLTYPIST_MODEL:-$REFERENCE_ROOT/public_data/scrna/Immune_All_Low.pkl}"
+if [[ -f "$SCRNA_INPUT" && -f "$CT_MODEL" && -x "$SCRN_ENV/bin/python" ]]; then
+  if "$SCRN_ENV/bin/python" - "$SCRNA_INPUT" "$SCRNA_DIR/run" "$THREADS" "$CT_MODEL" <<'PY' > "$LOGS/03_scrna.log" 2>&1
 import json, sys
 from pathlib import Path
 from ultimate.runtime import apply_thread_budget, thread_budget
@@ -196,33 +210,34 @@ with apply_thread_budget(thread_budget({}, th)):
         output_dir=out,
         max_cells=5000,
         random_seed=7,
-        analysis_level="validated_backend",
-        public_dataset=True,
+        analysis_level="smoke_backend" if inp.name == "synthetic_integer.h5ad" else "validated_backend",
+        public_dataset=inp.name != "synthetic_integer.h5ad",
         dataset_label=inp.stem,
         celltypist_model=ct_model,
+        config={"modules": {"scrna": {"batch_correction": "harmony"}}},
     )
 print(json.dumps(manifest, indent=2, ensure_ascii=False))
 if manifest.get("status") != "ready":
     raise SystemExit(1)
+ready = {row["backend_id"] for row in manifest["backend_status"] if row["status"] == "ready"}
+required = {"scrna.annotation.celltypist", "scrna.integration.harmony"}
+if not required.issubset(ready):
+    raise SystemExit(f"single-cell backends not ready: {sorted(required - ready)}")
 PY
   then
     record "03_scrna_mvp" "ready" "$LOGS/03_scrna.log" "$SCRNA_DIR/run"
   else
     record "03_scrna_mvp" "failed" "$LOGS/03_scrna.log" "validate-scrna non-zero"
   fi
-  printf 'barcode\tbatch\tdonor\tcondition\tcell_type\n' > "$SCRNA_DIR/samplesheet_with_batch.tsv"
-  echo "[xielab_e2e] batch-correction smoke needs samplesheet_with_batch.tsv populated (barcode/batch/...) then rerun with modules.scrna.batch_correction=harmony" >> "$LOGS/03_scrna.log"
 else
-  record "03_scrna_mvp" "skipped" "$LOGS/03_scrna.log" "public_scrna_input_or_env_missing"
+  record "03_scrna_mvp" "skipped" "$LOGS/03_scrna.log" "scRNA input, CellTypist model, or environment missing"
 fi
-if [[ -x "$BIO_R_ENV/bin/Rscript" ]]; then
-  if "$BIO_R_ENV/bin/Rscript" -e 'quit(status=ifelse(requireNamespace("edgeR", quietly=TRUE),0,2))' > /dev/null 2>&1; then
-    record "03_paired_edger" "ready" "$LOGS/03_scrna.log" "edgeR available in $BIO_R_ENV"
-  else
-    record "03_paired_edger" "skipped" "$LOGS/03_scrna.log" "dependency_missing:edgeR"
-  fi
+SCRNA_R_ENV="${ULTIMATE_SCRNA_R_ENV:-$ENV_ROOT/ultimate-scrna-r}"
+if PATH="$SCRNA_R_ENV/bin:$PATH" "$SCRNA_R_ENV/bin/Rscript" \
+    "$PROJECT_ROOT/tests/R/test_scrna_paired_pseudobulk_edger.R" > "$LOGS/03_paired_edger.log" 2>&1; then
+  record "03_paired_edger" "ready" "$LOGS/03_paired_edger.log" "paired edgeR positive and negative controls"
 else
-  record "03_paired_edger" "skipped" "$LOGS/03_scrna.log" "bio_r_env_missing:$BIO_R_ENV"
+  record "03_paired_edger" "failed" "$LOGS/03_paired_edger.log" "paired edgeR regression failed"
 fi
 
 # ---------------------------------------------------------------- stage 4
@@ -234,7 +249,21 @@ PROT_SHEET="${ULTIMATE_E2E_PROTEOMICS_SAMPLESHEET:-$PROT_DIR/samplesheet.tsv}"
 if [[ ! -f "$PROT_SHEET" && -f "$(dirname -- "$PROT_MATRIX")/samplesheet.tsv" ]]; then
   PROT_SHEET="$(dirname -- "$PROT_MATRIX")/samplesheet.tsv"
 fi
-CLIN_TABLE="${ULTIMATE_E2E_CLINICAL:-$REFERENCE_ROOT/public_data/clinical/clinical.tsv}"
+CLIN_TABLE="${ULTIMATE_E2E_CLINICAL:-$WORK/synthetic_survival.tsv}"
+if [[ -z "${ULTIMATE_E2E_CLINICAL:-}" ]]; then
+  "$PY" - "$CLIN_TABLE" <<'PYGEN'
+import csv
+import random
+import sys
+
+rng = random.Random(42)
+with open(sys.argv[1], "w", newline="") as stream:
+    writer = csv.writer(stream, delimiter="\t")
+    writer.writerow(["sample_id", "survival_time", "event"])
+    for i in range(80):
+        writer.writerow([f"synthetic_{i:03}", rng.randrange(1, 1000), int(rng.random() < 0.7)])
+PYGEN
+fi
 if [[ -n "$PROT_MATRIX" && -f "$PROT_MATRIX" && -f "$PROT_SHEET" ]]; then
   cat > "$PROT_DIR/config/project.yaml" <<YAML
 project:
@@ -325,6 +354,23 @@ echo "[xielab_e2e] stage 5: validation-index + audit-production"
   && record "05_audit_production" "ready" "$LOGS/05_audit_production.json" "" \
   || record "05_audit_production" "failed" "$LOGS/05_audit_production.json" "non-zero"
 
+# ---------------------------------------------------------------- stages 6 and 7
+for module in rnaseq tumor_sc; do
+  if [[ "$module" == rnaseq ]]; then
+    stage=06_salmon_tximport
+    python="$PY"
+  else
+    stage=07_tumor_cnv
+    python="$SCRN_ENV/bin/python"
+  fi
+  if "$python" "$PROJECT_ROOT/scripts/xielab_order_rehearsal.py" "$WORK/$stage" \
+      --regression "$module" > "$LOGS/$stage.log" 2>&1; then
+    record "$stage" ready "$LOGS/$stage.log" "$WORK/$stage"
+  else
+    record "$stage" failed "$LOGS/$stage.log" "backend or artifact verification failed"
+  fi
+done
+
 "$PY" - "$RESULTS" "$REPORT" "$E2E_DIR" <<'PY'
 import sys
 from datetime import datetime, timezone
@@ -363,7 +409,7 @@ PY
 echo "[xielab_e2e] done. Report: $REPORT"
 
 # Strict exit contract (M6):
-#   This five-stage suite is an *auxiliary* regression. It fails whenever any
+#   This seven-stage suite is an *auxiliary* regression. It fails whenever any
 #   stage is not `ready`: a skipped or blocked stage means the evidence the suite
 #   claims to produce was never actually produced, so exiting 0 would report a
 #   false pass. Set ULTIMATE_E2E_ALLOW_SKIP=1 only for a deliberate dry run.
