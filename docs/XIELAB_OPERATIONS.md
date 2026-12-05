@@ -182,3 +182,54 @@ H1975 为培养癌细胞系参照，CNV 表达结果仅表示相对于该参照�
 肿瘤单执行复现脚本时，设置 `ULTIMATE_ENV="$ULTIMATE_RUNTIME_ROOT/envs/ultimate-scrna"`。
 生产全量重跑另外要求 Slurm、`ULTIMATE_ALLOW_OVERWRITE=1`，以及
 `ULTIMATE_RERUN_APPROVAL` 指向与配置快照和输出目录匹配的审批 JSON。
+
+### 离线单细胞通讯与活性先验
+
+预先在 node70 获取先验和健康供者 PBMC 的过滤计数。分析作业仅读取本地文件。
+
+```bash
+sbatch slurm/xielab_cache_scrna_priors.sbatch --mouse
+sbatch --account=xielab --partition=compute_pro --qos=normal --nodelist=node70 \
+  --cpus-per-task=4 --mem=16G --time=00:25:00 scripts/cache_healthy_pbmc.sh
+```
+
+先验缓存位于 `$ULTIMATE_RUNTIME_ROOT/cache/public_data/priors/`。
+`priors_manifest.json` 记录来源、decoupler 版本、时间、Slurm 作业号、行数、源数和
+SHA-256。更新先验时按该清单核对文件。归档交付时保留原先验及 `input_checksums.tsv`。
+
+```yaml
+project:
+  organism: human
+resources:
+  progeny: ./priors/progeny_human_top500.tsv
+  collectri: ./priors/collectri_human.tsv
+modules:
+  scrna:
+    enabled: true
+    preset: communication
+    liana_groupby: reviewed_cell_type
+    liana_expr_prop: 0.2
+    liana_min_cells: 10
+    liana_n_perms: 100
+report:
+  embed_images: true
+```
+
+`modules.scrna.progeny_resource` 和 `collectri_resource` 可覆盖 `resources` 中的路径。
+未配置时按物种读取缓存。只支持本地 TSV/CSV，至少含 `source`、`target`、`weight`。
+远程 URL 记录为 `remote_url_not_allowed`。显式文件缺失时跳过，默认缓存缺失时可生成
+标明 `curated_fallback` 的探索结果。每个真实先验源至少需匹配 5 个表达基因。
+`functional_backend_status.tsv` 分别记录两套先验的状态、来源和内容哈希。
+活性表的 `p_adj` 来自 decoupler 2.2，通路使用 MLM，TF 使用 ULM。MLM 数值失败时记录
+ULM 回退。两类活性以全基因 log 表达的细胞组均值拟合。
+
+LIANA 默认使用随包提供的 `consensus`（人）或 `mouseconsensus`（鼠）。
+`liana_resource` 只接受随包资源名，线程数受 `ultimate run --threads` 和 Slurm 的预算约束。
+至少需要两个符合最小细胞数的注释组。未配置 `liana_groupby` 时可采用经过审阅的标注或
+本地 CellTypist 的预测标签。用 `communication_backend_status.tsv` 核对资源、组数、置换数和
+状态。基因覆盖低于 LIANA 资源要求时记录 `insufficient_gene_overlap` 并跳过。
+通讯、通路和 TF 热图纳入内嵌 HTML 报告。表达推断可用于提出假设，需结合独立证据解释。
+
+第 3 阶段优先读取 `cache/public_data/scrna/healthy_pbmc_10x.h5ad`，缓存缺失时生成合成
+计数。第 4 阶段默认使用合成生存表。专项内部演练可提交
+`slurm/xielab_scrna_comm_activity.sbatch --case pbmc|cell_lines|negative`。
