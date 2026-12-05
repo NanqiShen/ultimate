@@ -18,6 +18,8 @@ import pandas as pd
 from ultimate.analysis_levels import classify_analysis_level
 from ultimate.env_router import resolve_packaged_asset, resolve_rscript
 from ultimate.plot_style import apply_clinical_journal_style, save_figure
+from ultimate.runtime import apply_thread_budget, effective_thread_budget
+from ultimate.scrna_priors import is_remote_prior, load_local_prior, prior_location
 
 
 SIGNATURES: dict[str, list[str]] = {
@@ -345,14 +347,6 @@ def run_scrna_validation(
 
     sc.tl.rank_genes_groups(adata, groupby="cluster", method="wilcoxon", pts=True, use_raw=adata.raw is not None)
     _write_tables(sc, adata, tables, level.analysis_level)
-    functional_status, functional_artifacts = _run_functional_backend(
-        adata=adata,
-        tables=tables,
-        figures=figures,
-        analysis_level=level.analysis_level,
-    )
-    backend_rows.append(functional_status)
-    backend_artifacts.update(functional_artifacts)
     pseudobulk_paths = _write_pseudobulk(counts_adata, adata.obs, tables, level.analysis_level)
     pseudobulk_status, pseudobulk_backend_artifacts = _run_pseudobulk_de_backend(
         tables=tables,
@@ -391,12 +385,23 @@ def run_scrna_validation(
     )
     backend_rows.append(celltypist_status)
     backend_artifacts.update(celltypist_artifacts)
+    full_gene_adata.obs = adata.obs.loc[full_gene_adata.obs_names].copy()
+    functional_status, functional_artifacts = _run_functional_backend(
+        adata=adata,
+        tables=tables,
+        figures=figures,
+        analysis_level=level.analysis_level,
+        config=config,
+    )
+    backend_rows.append(functional_status)
+    backend_artifacts.update(functional_artifacts)
     liana_status, liana_artifacts = _run_liana_backend(
         adata=adata,
         tables=tables,
         figures=figures,
         analysis_level=level.analysis_level,
         random_seed=random_seed,
+        config=config,
     )
     backend_rows.append(liana_status)
     backend_artifacts.update(liana_artifacts)
@@ -1559,6 +1564,9 @@ def _run_celltypist_backend(
             analysis_level,
             "CellTypist labels depend on the supplied model/reference; max probability is a model score, not a calibrated probability that the label is correct.",
         )
+        # Propagate predictions only after the annotation backend has finished successfully.
+        for column in ("celltypist_label", "celltypist_label_source", "celltypist_max_probability"):
+            adata.obs[column] = annotation_adata.obs[column].reindex(adata.obs_names)
         return _backend_row(backend_id, "ready", analysis_level, ""), _celltypist_artifacts(
             annotation_path,
             confidence_path,
@@ -1994,181 +2002,232 @@ def _attach_celltypist_embedding(adata, embedding):
     return adata
 
 
-def _run_functional_backend(*, adata, tables: Path, figures: Path, analysis_level: str) -> tuple[dict[str, Any], dict[str, str]]:
+ACTIVITY_WARNING = "表达推断活性仅用于提出假设，不能作为实验结合、磷酸化或因果机制证据。"
+
+
+def _run_functional_backend(
+    *, adata, tables: Path, figures: Path, analysis_level: str, config: dict | None = None,
+) -> tuple[dict[str, Any], dict[str, str]]:
     backend_id = "scrna.functional.decoupler_gseapy"
+    config = config or {}
     signature_path = tables / "signature_scores.tsv"
-    pathway_path = tables / "pathway_activity.tsv"
-    tf_path = tables / "tf_activity.tsv"
     status_path = tables / "functional_backend_status.tsv"
-    figure_path = figures / "signature_heatmap.png"
     artifacts = {
         "signature_scores": str(signature_path),
-        "pathway_activity": str(pathway_path),
-        "tf_activity": str(tf_path),
         "functional_backend_status": str(status_path),
-        "signature_heatmap": str(figure_path),
+        "signature_heatmap": str(figures / "signature_heatmap.png"),
     }
-    missing = [package for package in ("decoupler", "gseapy") if importlib.util.find_spec(package) is None]
-    if missing:
-        reason = "dependency_missing:" + ",".join(missing)
-        for path in (signature_path, pathway_path, tf_path):
-            _write_skip_table(path, backend_id, analysis_level, reason)
-        _write_functional_status(status_path, backend_id, analysis_level, "skipped", reason)
-        return _backend_row(backend_id, "skipped", analysis_level, reason), artifacts
-    try:
-        import decoupler as dc
-        import gseapy as gp
-        import importlib.metadata as md
-
-        cluster_expr = _cluster_expression_matrix(adata)
-        signature_sets = _present_gene_sets(cluster_expr.columns, SIGNATURES, min_genes=2)
-        tf_sets = _present_gene_sets(cluster_expr.columns, TF_SIGNATURES, min_genes=2)
-        if not signature_sets:
-            reason = "insufficient_gene_overlap:signature_sets"
-            for path in (signature_path, pathway_path, tf_path):
-                _write_skip_table(path, backend_id, analysis_level, reason)
-            _write_functional_status(status_path, backend_id, analysis_level, "skipped", reason)
-            return _backend_row(backend_id, "skipped", analysis_level, reason), artifacts
-
-        _write_signature_scores_table(tables, signature_path, analysis_level, backend_id)
-        pathway_rows = []
-        ssgsea = gp.ssgsea(
-            data=cluster_expr.T,
-            gene_sets=signature_sets,
-            min_size=2,
-            max_size=max(50, int(cluster_expr.shape[1])),
-            outdir=None,
-            no_plot=True,
-            threads=1,
-            seed=123,
-            verbose=False,
-        )
-        gseapy_scores = ssgsea.res2d.copy()
-        gseapy_scores["backend_id"] = backend_id
-        gseapy_scores["method"] = "gseapy_ssgsea"
-        gseapy_scores["analysis_level"] = analysis_level
-        pathway_rows.append(gseapy_scores)
-        decoupler_net = _gene_set_network(signature_sets)
-        decoupler_scores = dc.mt.aucell(cluster_expr, decoupler_net, tmin=2, raw=False, verbose=False)
-        pathway_rows.append(
-            _activity_result_to_long(
-                decoupler_scores,
-                backend_id=backend_id,
-                method="decoupler_aucell",
-                value_name="activity_score",
-                analysis_level=analysis_level,
-            )
-        )
-        pd.concat(pathway_rows, ignore_index=True, sort=False).to_csv(pathway_path, sep="\t", index=False)
-
-        if tf_sets:
-            tf_scores = dc.mt.ulm(cluster_expr, _gene_set_network(tf_sets), tmin=2, raw=False, verbose=False)
-            tf_activity = _activity_result_to_long(
-                tf_scores,
-                backend_id=backend_id,
-                method="decoupler_ulm_curated_tf_like_signatures",
-                value_name="tf_activity_score",
-                analysis_level=analysis_level,
-            )
-            tf_activity["warning"] = "TF activity uses curated expression-derived target signatures; it is not experimental TF binding evidence."
-            tf_activity.to_csv(tf_path, sep="\t", index=False)
+    _write_signature_scores_table(tables, signature_path, analysis_level, backend_id)
+    groupby, _ = _communication_groupby(adata)
+    groupby = groupby or "cluster"
+    expression = _cluster_expression_matrix(adata, groupby=groupby)
+    budget = effective_thread_budget(config)
+    version = _package_version("decoupler")
+    results = {}
+    for prior, output, score in (
+        ("progeny", "pathway_activity", "activity_score"),
+        ("collectri", "tf_activity", "tf_activity_score"),
+    ):
+        table_path = tables / f"{output}.tsv"
+        figure_path = figures / f"{output}_heatmap.png"
+        artifacts[output] = str(table_path)
+        artifacts[f"{output}_heatmap"] = str(figure_path)
+        location, source = prior_location(config, prior)
+        details = {"source": source, "path": "" if is_remote_prior(location) else location, "sha256": "", "n": 0}
+        try:
+            network = load_local_prior(location)
+        except FileNotFoundError:
+            details.update(status="skipped", reason="missing_local_prior")
+            if source == "runtime_cache":
+                signatures = SIGNATURES if prior == "progeny" else TF_SIGNATURES
+                overlap = _present_gene_sets(expression.columns, signatures, min_genes=2)
+                if overlap:
+                    network = _gene_set_network(overlap)
+                    details.update(source="curated_fallback", method="aucell" if prior == "progeny" else "ulm")
+        except (ValueError, OSError) as exc:
+            details.update(status="blocked", reason=str(exc))
         else:
-            _write_skip_table(tf_path, backend_id, analysis_level, "insufficient_gene_overlap:tf_signature_sets")
+            details["sha256"] = network.attrs["sha256"]
+            details["method"] = "mlm" if prior == "progeny" else "ulm"
 
-        _write_functional_status(
-            status_path,
-            backend_id,
-            analysis_level,
-            "ready",
-            "",
-            decoupler_version=md.version("decoupler"),
-            gseapy_version=md.version("gseapy"),
-        )
-        return _backend_row(backend_id, "ready", analysis_level, ""), artifacts
-    except Exception as exc:
-        reason = f"backend_failed:{type(exc).__name__}:{exc}"
-        for path in (signature_path, pathway_path, tf_path):
-            _write_skip_table(path, backend_id, analysis_level, reason)
-        _write_functional_status(status_path, backend_id, analysis_level, "failed", reason)
-        return _backend_row(backend_id, "failed", analysis_level, reason), artifacts
+        rows = pd.DataFrame()
+        if "method" in details:
+            if importlib.util.find_spec("decoupler") is None:
+                details.update(status="skipped", reason="dependency_missing:decoupler")
+            else:
+                min_targets = 2 if details["source"] == "curated_fallback" else 5
+                detected = expression.columns[(expression != 0).any(axis=0)]
+                net = network[network.target.isin(detected)]
+                enough = net.groupby("source").target.transform("size") >= min_targets
+                net = net[enough]
+                if expression.empty or net.empty:
+                    details.update(status="skipped", reason="insufficient_gene_overlap")
+                else:
+                    try:
+                        method, result, fit_note = _decoupler_fit(
+                            expression, net, details["method"], min_targets, budget,
+                        )
+                        suffix = "curated_fallback" if details["source"] == "curated_fallback" else prior
+                        rows = _activity_result_to_long(
+                            result, backend_id=backend_id, method=f"decoupler_{method}_{suffix}",
+                            value_name=score, analysis_level=analysis_level,
+                        )
+                        rows[["prior_source", "groupby"]] = [details["source"], groupby]
+                        rows["n_targets"] = rows.term.map(net.groupby("source").target.size())
+                        if rows.empty:
+                            details.update(status="skipped", reason="empty_activity_result")
+                        elif suffix == "curated_fallback":
+                            details.update(status="fallback", reason="missing_local_prior:curated_fallback", n=int(rows.term.nunique()))
+                        elif prior == "progeny" and rows.term.nunique() != 14:
+                            details.update(status="skipped", reason="insufficient_gene_overlap:expected_14_pathways",
+                                           n=int(rows.term.nunique()))
+                        else:
+                            details.update(status="ready", reason=fit_note, n=int(rows.term.nunique()))
+                    except Exception as exc:
+                        details.update(status="failed", reason=f"backend_failed:{type(exc).__name__}:{exc}")
+        if rows.empty:
+            _write_skip_table(table_path, backend_id, analysis_level, details["reason"])
+            _write_status_figure(figure_path, title=output, message=details["reason"].split(":", 1)[0])
+        else:
+            rows.to_csv(table_path, sep="\t", index=False)
+            selected = rows.drop_duplicates("term").head(24).term
+            heatmap = rows[rows.term.isin(selected)].pivot(index="term", columns="cluster", values=score)
+            _write_downstream_heatmap(heatmap.reindex(selected), figure_path, output, "Activity score", centered=True)
+        results[prior] = details
+    status = next((state for state in ("blocked", "failed", "skipped", "fallback")
+                   if any(item["status"] == state for item in results.values())), "ready")
+    status = "skipped" if status == "fallback" else status
+    reason = ";".join(f"{prior}:{item['reason']}" for prior, item in results.items() if item["reason"])
+    metadata = {"n_pathways": results["progeny"]["n"], "n_tfs": results["collectri"]["n"],
+                "n_expression_genes": expression.shape[1], "groupby": groupby, "threads": budget.threads}
+    for prior, item in results.items():
+        for key in ("status", "reason", "source", "path", "sha256"):
+            name = f"prior_{key}" if key in {"source", "path", "sha256"} else key
+            metadata[f"{prior}_{name}"] = item[key]
+    _write_functional_status(status_path, backend_id, analysis_level, status, reason,
+                             decoupler_version=version, **metadata)
+    return _backend_row(backend_id, status, analysis_level, reason), artifacts
+
+
+def _decoupler_fit(expression, network, method, min_targets, budget):
+    import decoupler as dc
+    import numba
+
+    original_threads = numba.get_num_threads()
+    try:
+        numba.set_num_threads(min(budget.threads, numba.config.NUMBA_NUM_THREADS))
+        with apply_thread_budget(budget):
+            try:
+                result = getattr(dc.mt, method)(expression, network, tmin=min_targets, raw=False, verbose=False)
+            except (np.linalg.LinAlgError, ValueError) as exc:
+                if method != "mlm":
+                    raise
+                result = dc.mt.ulm(expression, network, tmin=min_targets, raw=False, verbose=False)
+                return "ulm", result, f"mlm_fallback:{type(exc).__name__}"
+    finally:
+        numba.set_num_threads(original_threads)
+    return method, result, ""
 
 
 def _run_liana_backend(
-    *,
-    adata,
-    tables: Path,
-    figures: Path,
-    analysis_level: str,
-    random_seed: int,
+    *, adata, tables: Path, figures: Path, analysis_level: str, random_seed: int,
+    config: dict | None = None,
 ) -> tuple[dict[str, Any], dict[str, str]]:
     backend_id = "scrna.communication.liana"
     interactions_path = tables / "liana_interactions.tsv"
     network_path = tables / "communication_network.tsv"
     status_path = tables / "communication_backend_status.tsv"
     figure_path = figures / "communication_dotplot.png"
+    heatmap_path = figures / "communication_network_heatmap.png"
     artifacts = {
         "liana_interactions": str(interactions_path),
         "communication_network": str(network_path),
         "communication_backend_status": str(status_path),
         "communication_dotplot": str(figure_path),
+        "communication_network_heatmap": str(heatmap_path),
     }
+    config = config or {}
+    module = (config.get("modules") or {}).get("scrna") or {}
+    organism = (config.get("project") or {}).get("organism", "human")
+    resource = str(module.get("liana_resource") or ("mouseconsensus" if organism == "mouse" else "consensus"))
+    metadata = {"resource": resource, "organism": organism}
+
+    def incomplete(status, reason):
+        _write_liana_skip_outputs(interactions_path, network_path, status_path, figure_path,
+                                  backend_id, analysis_level, reason, status=status, **metadata)
+        _write_status_figure(heatmap_path, title="LIANA network", message=reason.split(":", 1)[0])
+        return _backend_row(backend_id, status, analysis_level, reason), artifacts
+
+    if is_remote_prior(resource):
+        return incomplete("blocked", "remote_url_not_allowed")
     if importlib.util.find_spec("liana") is None:
-        reason = "dependency_missing:liana"
-        _write_liana_skip_outputs(interactions_path, network_path, status_path, figure_path, backend_id, analysis_level, reason)
-        return _backend_row(backend_id, "skipped", analysis_level, reason), artifacts
-    groupby, reason = _communication_groupby(adata)
-    if reason:
-        _write_liana_skip_outputs(interactions_path, network_path, status_path, figure_path, backend_id, analysis_level, reason)
-        return _backend_row(backend_id, "skipped", analysis_level, reason), artifacts
+        return incomplete("skipped", "dependency_missing:liana")
     try:
-        import importlib.metadata as md
+        expr_prop = float(module.get("liana_expr_prop", 0.2))
+        min_cells = int(module.get("liana_min_cells", 10))
+        n_perms = int(module.get("liana_n_perms", 100))
+        if not (0 < expr_prop <= 1 and min_cells > 0 and n_perms > 0):
+            raise ValueError("expected 0 < expr_prop <= 1, min_cells >= 1, n_perms >= 1")
+    except (ValueError, TypeError) as exc:
+        return incomplete("blocked", f"invalid_liana_config:{exc}")
+    groupby, reason = _communication_groupby(adata, preferred=module.get("liana_groupby"), min_cells=min_cells)
+    if reason:
+        return incomplete("skipped", reason)
+    budget = effective_thread_budget(config)
+    metadata.update(expr_prop=expr_prop, min_cells=min_cells, n_perms=n_perms, n_jobs=budget.threads)
+    try:
+        from importlib.metadata import version
         import liana as li
 
-        work = adata.copy()
-        li.mt.rank_aggregate(
-            work,
-            groupby=groupby,
-            resource_name="consensus",
-            expr_prop=0.2,
-            min_cells=10,
-            n_perms=20,
-            n_jobs=1,
-            seed=random_seed,
-            use_raw=True,
-            key_added="liana_res",
-            inplace=True,
-            verbose=False,
-        )
+        if resource not in li.rs.show_resources():
+            return incomplete("blocked", "unknown_bundled_liana_resource")
+        labels = _communication_labels(adata.obs[groupby])
+        groups = labels.value_counts()
+        keep = labels.isin(groups[groups >= min_cells].index)
+        work = adata[keep.index[keep]].copy()
+        work.obs[groupby] = labels.loc[work.obs_names].astype("category")
+        use_raw = work.raw is not None
+        metadata["n_expression_genes"] = work.raw.n_vars if use_raw else work.n_vars
+        metadata["liana_version"] = version("liana")
+        with apply_thread_budget(budget):
+            li.mt.rank_aggregate(
+                work, groupby=groupby, resource_name=resource, expr_prop=expr_prop,
+                min_cells=min_cells, n_perms=n_perms, n_jobs=budget.threads, seed=random_seed,
+                use_raw=use_raw, key_added="liana_res", inplace=True, verbose=False,
+            )
         interactions = pd.DataFrame(work.uns.get("liana_res", pd.DataFrame())).copy()
         if interactions.empty:
-            reason = "empty_result:liana_res"
-            _write_liana_skip_outputs(interactions_path, network_path, status_path, figure_path, backend_id, analysis_level, reason)
-            return _backend_row(backend_id, "skipped", analysis_level, reason), artifacts
+            return incomplete("skipped", "empty_result:liana_res")
+        for column in ("magnitude_rank", "specificity_rank"):
+            if column in interactions:
+                interactions[column] = pd.to_numeric(interactions[column], errors="coerce")
+        rank_cols = [key for key in ("magnitude_rank", "specificity_rank") if key in interactions]
+        if rank_cols:
+            interactions = interactions.sort_values([*rank_cols, "source", "target", "ligand_complex", "receptor_complex"])
+        method = f"liana_rank_aggregate_{resource}"
         interactions["backend_id"] = backend_id
-        interactions["method"] = "liana_rank_aggregate_consensus"
+        interactions["method"] = method
+        interactions["resource"] = resource
         interactions["groupby"] = groupby
         interactions["analysis_level"] = analysis_level
-        interactions["warning"] = "Ligand-receptor communication is an expression-derived statistical inference, not direct mechanism proof."
+        interactions["warning"] = "配体–受体候选来自表达统计推断，不能作为细胞接触或因果机制证据。"
         interactions.to_csv(interactions_path, sep="\t", index=False)
-        network = _liana_network_summary(interactions, backend_id, groupby, analysis_level)
+        network = _liana_network_summary(interactions, backend_id, groupby, analysis_level, method=method)
         network.to_csv(network_path, sep="\t", index=False)
         _write_liana_dotplot(interactions, figure_path)
+        matrix = network.pivot(index="source", columns="target", values="n_interactions").fillna(0)
+        cells = sorted(work.obs[groupby].unique())
+        matrix = matrix.reindex(index=cells, columns=cells, fill_value=0)
+        _write_downstream_heatmap(matrix, heatmap_path, "LIANA interaction counts", "Candidate count")
         _write_liana_status(
-            status_path,
-            backend_id,
-            analysis_level,
-            "ready",
-            "",
-            groupby=groupby,
-            liana_version=md.version("liana"),
-            n_interactions=int(interactions.shape[0]),
-            n_cell_groups=int(work.obs[groupby].astype(str).nunique()),
+            status_path, backend_id, analysis_level, "ready", "", groupby=groupby,
+            n_interactions=len(interactions), n_cell_groups=len(cells), **metadata,
         )
         return _backend_row(backend_id, "ready", analysis_level, ""), artifacts
     except Exception as exc:
-        reason = f"backend_failed:{type(exc).__name__}:{exc}"
-        _write_liana_skip_outputs(interactions_path, network_path, status_path, figure_path, backend_id, analysis_level, reason)
-        return _backend_row(backend_id, "failed", analysis_level, reason), artifacts
+        if isinstance(exc, ValueError) and "Too few features from the resource were found in the data" in str(exc):
+            return incomplete("skipped", "insufficient_gene_overlap")
+        return incomplete("failed", f"backend_failed:{type(exc).__name__}:{exc}")
 
 
 def _run_cellchat_backend(
@@ -2818,15 +2877,17 @@ def _full_gene_expression_adata(adata):
     return expression
 
 
-def _cluster_expression_matrix(adata) -> pd.DataFrame:
-    from scipy import sparse
-
+def _cluster_expression_matrix(adata, *, groupby: str = "cluster") -> pd.DataFrame:
     source = _full_gene_expression_adata(adata)
+    labels = adata.obs.loc[source.obs_names, groupby]
+    labels = labels.dropna().astype(str) if groupby == "cluster" else _communication_labels(labels)
+    groups = labels.groupby(labels, sort=True).groups
     matrix = source.X
-    values = matrix.toarray() if sparse.issparse(matrix) else np.asarray(matrix)
-    frame = pd.DataFrame(values, index=source.obs_names.astype(str), columns=source.var_names.astype(str))
-    clusters = adata.obs.loc[source.obs_names, "cluster"].astype(str)
-    return frame.groupby(clusters, observed=False).mean()
+    positions = source.obs_names.get_indexer
+    return pd.DataFrame.from_dict(
+        {label: np.asarray(matrix[positions(cells)].mean(axis=0)).ravel() for label, cells in groups.items()},
+        orient="index", columns=source.var_names.astype(str),
+    )
 
 
 def _present_gene_sets(features: pd.Index | list[str], gene_sets: dict[str, list[str]], *, min_genes: int) -> dict[str, list[str]]:
@@ -2856,13 +2917,21 @@ def _activity_result_to_long(
     analysis_level: str,
 ) -> pd.DataFrame:
     scores = result[0] if isinstance(result, tuple) else result
-    frame = pd.DataFrame(scores)
-    frame.index.name = "cluster"
-    long = frame.reset_index().melt(id_vars="cluster", var_name="term", value_name=value_name)
+    frame = pd.DataFrame(scores).rename_axis(index="cluster", columns="term")
+    long = frame.stack().rename(value_name).reset_index()
+    if isinstance(result, tuple) and result[1] is not None:
+        adjusted = pd.DataFrame(result[1]).reindex_like(frame)
+        adjusted = adjusted.rename_axis(index="cluster", columns="term").stack().rename("p_adj").reset_index()
+        long = long.merge(adjusted, on=["cluster", "term"], how="left")
+    else:
+        long["p_adj"] = np.nan
+    long["_magnitude"] = long[value_name].abs()
+    long = long.sort_values(["p_adj", "_magnitude", "cluster", "term"],
+                            ascending=[True, False, True, True]).drop(columns="_magnitude")
     long["backend_id"] = backend_id
     long["method"] = method
     long["analysis_level"] = analysis_level
-    long["warning"] = "Expression-derived activity score; not a direct functional assay or mechanism proof."
+    long["warning"] = ACTIVITY_WARNING
     return long
 
 
@@ -2894,6 +2963,7 @@ def _write_functional_status(
     *,
     decoupler_version: str = "",
     gseapy_version: str = "",
+    **metadata,
 ) -> None:
     pd.DataFrame(
         [
@@ -2904,26 +2974,51 @@ def _write_functional_status(
                 "decoupler_version": decoupler_version,
                 "gseapy_version": gseapy_version,
                 "analysis_level": analysis_level,
-                "warning": "Signature/pathway/TF activity scores are expression-derived; they are not direct functional assays or mechanism proof.",
+                "warning": ACTIVITY_WARNING,
+                **metadata,
             }
         ]
     ).to_csv(path, sep="\t", index=False)
 
 
-def _communication_groupby(adata) -> tuple[str, str]:
-    candidates = ("reviewed_cell_type", "cell_type", "manual_cell_type", "celltypist_label", "majority_voting")
+def _communication_labels(labels: pd.Series) -> pd.Series:
+    labels = labels.dropna().astype(str).str.strip()
+    return labels[~labels.str.lower().isin({"", "nan", "none", "unassigned", "unknown"})]
+
+
+def _communication_groupby(adata, *, preferred: str | None = None, min_cells: int = 10) -> tuple[str, str]:
+    candidates = (preferred,) if preferred else (
+        "reviewed_cell_type", "cell_type", "manual_cell_type", "celltypist_label", "majority_voting",
+    )
     for column in candidates:
-        if column not in adata.obs:
+        if column not in adata.obs or column in {"cluster", "leiden", "louvain"}:
             continue
-        labels = adata.obs[column].astype(str)
-        labels = labels[~labels.isin({"", "nan", "None", "unassigned", "unknown"})]
-        if labels.nunique() < 2:
+        counts = _communication_labels(adata.obs[column]).value_counts()
+        if counts.empty:
             continue
-        counts = labels.value_counts()
-        if int((counts >= 10).sum()) < 2:
-            return "", f"insufficient_cells_per_group:{column}:need_two_groups_with_min_10_cells"
+        if int((counts >= min_cells).sum()) < 2:
+            return "", f"insufficient_cells_per_group:{column}:need_two_groups_with_min_{min_cells}_cells"
         return column, ""
     return "", "annotation_required:reviewed_cell_type_or_celltypist_label"
+
+
+def _write_downstream_heatmap(matrix: pd.DataFrame, path: Path, title: str, legend: str, *, centered: bool = False):
+    import matplotlib.pyplot as plt
+    import seaborn as sns
+
+    apply_clinical_journal_style()
+    width = min(14, max(7, matrix.shape[1] * 0.58 + 4))
+    height = min(14, max(4, matrix.shape[0] * 0.37 + 2))
+    fig, ax = plt.subplots(figsize=(width, height))
+    try:
+        sns.heatmap(matrix, ax=ax, cmap="vlag" if centered else "Blues",
+                    center=0 if centered else None, cbar_kws={"label": legend})
+        ax.set_title(title)
+        ax.set_xlabel("Target group" if not centered else "Cell group")
+        ax.set_ylabel("Source group" if not centered else "")
+        save_figure(path, close=False)
+    finally:
+        plt.close(fig)
 
 
 def _write_liana_skip_outputs(
@@ -2934,18 +3029,19 @@ def _write_liana_skip_outputs(
     backend_id: str,
     analysis_level: str,
     reason: str,
+    *, status: str = "skipped", **metadata,
 ) -> None:
     _write_skip_table(interactions_path, backend_id, analysis_level, reason)
     _write_skip_table(network_path, backend_id, analysis_level, reason)
-    _write_liana_status(status_path, backend_id, analysis_level, "skipped", reason)
+    _write_liana_status(status_path, backend_id, analysis_level, status, reason, **metadata)
     _write_status_figure(
         figure_path,
-        title="LIANA skipped",
-        message=reason,
+        title=f"LIANA {status}",
+        message=reason.split(":", 1)[0],
     )
 
 
-def _liana_network_summary(interactions: pd.DataFrame, backend_id: str, groupby: str, analysis_level: str) -> pd.DataFrame:
+def _liana_network_summary(interactions: pd.DataFrame, backend_id: str, groupby: str, analysis_level: str, *, method: str) -> pd.DataFrame:
     frame = interactions.copy()
     for column in ("lrscore", "magnitude_rank", "specificity_rank"):
         if column in frame:
@@ -2962,7 +3058,7 @@ def _liana_network_summary(interactions: pd.DataFrame, backend_id: str, groupby:
         agg["mean_specificity_rank"] = ("specificity_rank", "mean")
     network = frame.groupby(["source", "target"], observed=False).agg(**agg).reset_index()
     network["backend_id"] = backend_id
-    network["method"] = "liana_rank_aggregate_consensus"
+    network["method"] = method
     network["groupby"] = groupby
     network["analysis_level"] = analysis_level
     network["warning"] = "Aggregated ligand-receptor candidates; not direct cell-cell contact or causal evidence."
@@ -2984,6 +3080,7 @@ def _write_liana_status(
     liana_version: str = "",
     n_interactions: int = 0,
     n_cell_groups: int = 0,
+    **metadata,
 ) -> None:
     pd.DataFrame(
         [
@@ -2996,7 +3093,8 @@ def _write_liana_status(
                 "n_interactions": n_interactions,
                 "n_cell_groups": n_cell_groups,
                 "analysis_level": analysis_level,
-                "warning": "LIANA ligand-receptor results are expression-derived statistical candidates and require biological review.",
+                "warning": "配体–受体候选来自表达统计推断，需结合独立生物学证据解释。",
+                **metadata,
             }
         ]
     ).to_csv(path, sep="\t", index=False)

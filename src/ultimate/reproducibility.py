@@ -18,6 +18,7 @@ from typing import Any
 import yaml
 
 from ultimate.paths import environment_root
+from ultimate.scrna_priors import PRIOR_NAMES, is_remote_prior, prior_location
 
 
 DEFAULT_CHECKSUM_MAX_BYTES = 256 * 1024 * 1024
@@ -25,6 +26,7 @@ INPUT_PATH_KEYS = (
     "samplesheet",
     "input_matrix",
     "input_h5ad",
+    "celltypist_model",
     "salmon_quant_dir",
     "quant_dir",
     "gtf",
@@ -248,6 +250,17 @@ def _collect_input_paths(config: dict[str, Any]) -> list[tuple[str, Any]]:
     gmt = (config.get("resources") or {}).get("msigdb")
     if isinstance(gmt, str):
         rows.append(("resources.msigdb", gmt))
+    model = (config.get("resources") or {}).get("celltypist_model")
+    if isinstance(model, str):
+        rows.append(("resources.celltypist_model", model))
+    scrna = (config.get("modules") or {}).get("scrna") or {}
+    if scrna.get("enabled"):
+        for name in PRIOR_NAMES:
+            location, source = prior_location(config, name)
+            if not is_remote_prior(location):
+                key = {"module_local": f"modules.scrna.{name}_resource",
+                       "resource_local": f"resources.{name}", "runtime_cache": f"runtime_cache.{name}"}[source]
+                rows.append((key, location))
     request = config.get("analysis_request")
     if isinstance(request, str):
         rows.append(("analysis_request", request))

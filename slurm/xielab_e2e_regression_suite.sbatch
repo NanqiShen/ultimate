@@ -19,7 +19,7 @@
 #   1. ultimate doctor (core + per-modality diagnostics)
 #   2. bulk RNA-seq : real count matrix -> R DESeq2/edgeR -> local GMT enrichment
 #                     -> customer-package -> delivery-check
-#   3. scRNA-seq    : synthetic single-cell count fixture -> full-gene retention -> CellTypist
+#   3. scRNA-seq    : healthy donor PBMC cache or synthetic fallback -> full-gene retention -> CellTypist
 #                     -> multi-sample/paired edgeR pseudobulk DE -> batch correction smoke
 #   4. proteomics / clinical survival : real limma + real KM/Cox + report.html render check
 #   5. refresh validation-index and audit-production
@@ -178,11 +178,12 @@ else
 fi
 
 # ---------------------------------------------------------------- stage 3
-echo "[xielab_e2e] stage 3: scRNA-seq (CellTypist + paired edgeR + batch smoke)"
+echo "[xielab_e2e] stage 3: scRNA-seq (CellTypist + Harmony + LIANA + activity + paired edgeR)"
 SCRNA_DIR="$WORK/scrna"
 mkdir -p "$SCRNA_DIR"
-SCRNA_INPUT="${ULTIMATE_E2E_SCRNA_INPUT:-$SCRNA_DIR/synthetic_integer.h5ad}"
-if [[ -z "${ULTIMATE_E2E_SCRNA_INPUT:-}" && -x "$SCRN_ENV/bin/python" ]]; then
+SCRNA_INPUT="${ULTIMATE_E2E_SCRNA_INPUT:-$REFERENCE_ROOT/public_data/scrna/healthy_pbmc_10x.h5ad}"
+if [[ -z "${ULTIMATE_E2E_SCRNA_INPUT:-}" && ! -s "$SCRNA_INPUT" && -x "$SCRN_ENV/bin/python" ]]; then
+  SCRNA_INPUT="$SCRNA_DIR/synthetic_integer.h5ad"
   "$SCRN_ENV/bin/python" - "$PROJECT_ROOT/scripts" "$SCRNA_DIR" "$ENV_ROOT/ultimate-scrna-r/bin/Rscript" <<'PYGEN' > "$LOGS/03_fixture.log" 2>&1 || true
 import sys
 from pathlib import Path
@@ -193,11 +194,13 @@ PYGEN
 fi
 CT_MODEL="${ULTIMATE_E2E_CELLTYPIST_MODEL:-$REFERENCE_ROOT/public_data/scrna/Immune_All_Low.pkl}"
 if [[ -f "$SCRNA_INPUT" && -f "$CT_MODEL" && -x "$SCRN_ENV/bin/python" ]]; then
-  if "$SCRN_ENV/bin/python" - "$SCRNA_INPUT" "$SCRNA_DIR/run" "$THREADS" "$CT_MODEL" <<'PY' > "$LOGS/03_scrna.log" 2>&1
+  if "$SCRN_ENV/bin/python" - "$SCRNA_INPUT" "$SCRNA_DIR/run" "$THREADS" "$CT_MODEL" "$PROJECT_ROOT/scripts" <<'PY' > "$LOGS/03_scrna.log" 2>&1
 import json, sys
 from pathlib import Path
 from ultimate.runtime import apply_thread_budget, thread_budget
 from ultimate.scrna_smoke import run_scrna_validation
+sys.path.insert(0, sys.argv[5])
+from xielab_scrna_comm_activity import check_downstream
 
 inp = Path(sys.argv[1])
 out = Path(sys.argv[2])
@@ -208,7 +211,7 @@ with apply_thread_budget(thread_budget({}, th)):
         input_path=inp,
         input_type="h5ad",
         output_dir=out,
-        max_cells=5000,
+        max_cells=2300,
         random_seed=7,
         analysis_level="smoke_backend" if inp.name == "synthetic_integer.h5ad" else "validated_backend",
         public_dataset=inp.name != "synthetic_integer.h5ad",
@@ -220,9 +223,11 @@ print(json.dumps(manifest, indent=2, ensure_ascii=False))
 if manifest.get("status") != "ready":
     raise SystemExit(1)
 ready = {row["backend_id"] for row in manifest["backend_status"] if row["status"] == "ready"}
-required = {"scrna.annotation.celltypist", "scrna.integration.harmony"}
+required = {"scrna.annotation.celltypist", "scrna.integration.harmony",
+            "scrna.communication.liana", "scrna.functional.decoupler_gseapy"}
 if not required.issubset(ready):
     raise SystemExit(f"single-cell backends not ready: {sorted(required - ready)}")
+check_downstream(out)
 PY
   then
     record "03_scrna_mvp" "ready" "$LOGS/03_scrna.log" "$SCRNA_DIR/run"

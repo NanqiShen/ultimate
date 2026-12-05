@@ -463,6 +463,7 @@ def test_celltypist_backend_uses_full_gene_raw_expression(tmp_path: Path, monkey
     row, _ = scrna_smoke._run_celltypist_backend(adata=hvg, tables=tables, analysis_level="validated_backend", model_path=model)
 
     assert row["status"] == "ready"
+    assert hvg.obs["celltypist_label"].astype(str).tolist() == ["mock_majority"] * 3
     assert observed["shape"] == (3, 4)
     assert observed["genes"] == ["G1", "G2", "G3_non_hvg", "G4_non_hvg"]
     assert observed["min_x"] >= 0.0

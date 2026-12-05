@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from ultimate.scrna_priors import PRIOR_NAMES, is_remote_prior
+
 from ultimate.paths import (
     default_reference_root,
     project_root,
@@ -59,9 +61,13 @@ def normalize_config(config: dict[str, Any], base_dir: Path) -> dict[str, Any]:
         organism_resources = resources.get(group)
         if isinstance(organism_resources, dict) and organism_resources.get("gtf"):
             organism_resources["gtf"] = str(resolve_resource(base_dir, organism_resources["gtf"], root=Path(project["server_root"])))
-    for key in ("msigdb", "cellchatdb", "public_cache"):
+    for key in ("msigdb", "cellchatdb", "public_cache", "celltypist_model"):
         if resources.get(key):
             resources[key] = str(resolve_resource(base_dir, resources[key], root=Path(project["server_root"])))
+    for key in PRIOR_NAMES:
+        value = resources.get(key)
+        if value and not is_remote_prior(value):
+            resources[key] = str(resolve_resource(base_dir, value, root=Path(project["server_root"])))
     report = normalized.setdefault("report", {})
     report.setdefault("style", "soft_color")
     report.setdefault("layout", "clinical_report")
@@ -83,6 +89,12 @@ def normalize_config(config: dict[str, Any], base_dir: Path) -> dict[str, Any]:
     for module_name in MODULE_ORDER:
         module_cfg = normalized["modules"].setdefault(module_name, {"enabled": False})
         module_cfg.setdefault("enabled", False)
+        if module_name == "scrna":
+            for name in PRIOR_NAMES:
+                key = f"{name}_resource"
+                value = module_cfg.get(key)
+                if value and not is_remote_prior(value):
+                    module_cfg[key] = str(resolve_resource(base_dir, value, root=Path(project["server_root"])))
         for path_key in (
             "input_matrix",
             "samplesheet",

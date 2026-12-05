@@ -5,6 +5,7 @@ import json
 import os
 import sys
 from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
 from dataclasses import asdict, dataclass
 from time import monotonic
 from typing import TextIO
@@ -24,6 +25,14 @@ class ThreadBudget:
 
     def as_dict(self):
         return asdict(self)
+
+
+
+_ACTIVE_BUDGET: ContextVar[ThreadBudget | None] = ContextVar("ultimate_thread_budget", default=None)
+
+
+def effective_thread_budget(config: dict) -> ThreadBudget:
+    return _ACTIVE_BUDGET.get() or thread_budget(config)
 
 
 def _positive(value, field: str) -> int:
@@ -71,6 +80,7 @@ def apply_thread_budget(budget: ThreadBudget):
     previous = {key: os.environ.get(key) for key in _THREAD_VARS}
     numexpr = sys.modules.get("numexpr")
     numexpr_previous = None
+    token = _ACTIVE_BUDGET.set(budget)
     try:
         for k in _THREAD_VARS:
             os.environ[k] = str(budget.threads)
@@ -80,6 +90,7 @@ def apply_thread_budget(budget: ThreadBudget):
         with threadpool_limits(limits=budget.threads):
             yield
     finally:
+        _ACTIVE_BUDGET.reset(token)
         if numexpr_previous is not None and numexpr_previous > 0:
             numexpr.set_num_threads(numexpr_previous)
         for k, v in previous.items():

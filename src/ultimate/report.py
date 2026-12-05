@@ -99,6 +99,7 @@ TOP_TABLE_KEYS = (
     "qc_metrics", "survival_results", "pseudobulk_de_results", "marker_genes",
     "enrichment_results", "clinical_feature_associations",
     "copykat_predictions", "infercnv_cell_cnv_summary",
+    "liana_interactions", "communication_network", "pathway_activity", "tf_activity",
 )
 
 
