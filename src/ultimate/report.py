@@ -100,6 +100,8 @@ TOP_TABLE_KEYS = (
     "enrichment_results", "clinical_feature_associations",
     "copykat_predictions", "infercnv_cell_cnv_summary",
     "liana_interactions", "communication_network", "pathway_activity", "tf_activity",
+    "spatial_autocorrelation", "domain_marker_preview", "marker_peaks", "dar_peaks", "differential_peaks",
+    "fragment_qc", "peak_gene_links",
 )
 
 
@@ -176,12 +178,17 @@ def _load_module_visuals(manifest: dict[str, Any], run_dir: Path) -> dict[str, d
         name = str(module.get("module", "unknown"))
         artifacts = module.get("artifacts") or {}
         figures: list[dict[str, str]] = []
-        for key, value in (artifacts.get("figures") or {}).items():
+        figure_paths = artifacts.get("figures") or {}
+        for key, value in figure_paths.items():
             if not value:
                 continue
             path = Path(str(value))
             if not path.exists():
                 continue
+            if path.suffix.lower() == ".svg" and str(key).endswith("_svg"):
+                preview = figure_paths.get(str(key)[:-4])
+                if preview and Path(preview).suffix.lower() == ".png" and Path(preview).is_file():
+                    continue
             figures.append({
                 "key": str(key),
                 "src": _relative_to_run(value, run_dir),

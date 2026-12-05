@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import importlib.util
 import json
-import os
+import sys
+from contextlib import redirect_stdout
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -26,7 +27,8 @@ from ultimate.modules.common import (
     write_module_report_bundle,
     write_tool_coverage_table,
 )
-from ultimate.paths import cache_root, project_root
+from ultimate.multiomics_inputs import local_input, public_visium_path, remote_input_key
+from ultimate.runtime import apply_thread_budget, effective_thread_budget
 from ultimate.plot_style import apply_clinical_journal_style, save_figure
 
 
@@ -64,10 +66,13 @@ def run_spatial_backend(*, config: dict[str, Any], output_dir: Path, samples: pd
         directory.mkdir(parents=True, exist_ok=True)
 
     module_cfg = _module_cfg(config)
-    input_ref = _primary_input_ref(config)
-    missing_inputs = _missing_input_reasons(config)
+    remote = remote_input_key(config, module_name)
+    input_ref = None if remote else _primary_input_ref(config)
+    missing_inputs = [f"remote_url_not_allowed:{remote}"] if remote else _missing_input_reasons(config)
     is_stub = bool(missing_inputs)
     status = "partial:spatial_inputs_missing" if missing_inputs else "complete_spatial_visium_backend"
+    if remote:
+        status = "partial:remote_url_not_allowed"
     public_dataset = bool(module_cfg.get("public_dataset") or module_cfg.get("validation_dataset") or module_cfg.get("validated_backend"))
     try:
         level = classify_analysis_level(
@@ -85,6 +90,7 @@ def run_spatial_backend(*, config: dict[str, Any], output_dir: Path, samples: pd
 
     artifacts: dict[str, dict[str, str]] = {"tables": {}, "figures": {}, "objects": {}, "reports": {}}
     warnings = [SPATIAL_WARNING]
+    vector_export = str((config.get("report") or {}).get("figure_format", "")).lower() == "svg"
     backend_plan_base = build_backend_plan(module_name, config)
     active_backend_ids = {str(row.get("backend_id")) for row in backend_plan_base.get("active_backends", []) if isinstance(row, dict)}
     backend_execution_rows: list[dict[str, Any]] = []
@@ -116,7 +122,7 @@ def run_spatial_backend(*, config: dict[str, Any], output_dir: Path, samples: pd
                     source_dataset=_source_dataset(config),
                 )
             )
-            artifacts["figures"].update(_write_spatial_figures(tables_dir=tables_dir, figures_dir=figures_dir))
+            artifacts["figures"].update(_write_spatial_figures(tables_dir=tables_dir, figures_dir=figures_dir, data=data, vector_export=vector_export))
             if "spatial.neighborhood.squidpy" in active_backend_ids:
                 neighborhood_artifacts = _run_spatial_neighborhood_backend(
                     tables_dir=tables_dir,
@@ -125,6 +131,8 @@ def run_spatial_backend(*, config: dict[str, Any], output_dir: Path, samples: pd
                     analysis_fields=level_fields,
                     input_artifact=str(input_ref or data.get("source", "")),
                     source_dataset=_source_dataset(config),
+                    threads=effective_thread_budget(config).threads,
+                    vector_export=vector_export,
                 )
                 artifacts["tables"].update(neighborhood_artifacts["tables"])
                 artifacts["figures"].update(neighborhood_artifacts["figures"])
@@ -143,7 +151,7 @@ def run_spatial_backend(*, config: dict[str, Any], output_dir: Path, samples: pd
     backend_execution_rows.append(
         {
             "backend_id": SPATIAL_BACKEND_ID,
-            "status": "ready" if not status.startswith("partial") else "skipped",
+            "status": "blocked" if remote else "skipped" if status.startswith("partial") else "ready",
             "analysis_level": level_fields.get("analysis_level") or "smoke_backend",
             "delivery_allowed": bool(level_fields.get("delivery_allowed") is True and not status.startswith("partial")),
             "validation_evidence_allowed": bool(level_fields.get("validation_evidence_allowed") is True and not status.startswith("partial")),
@@ -239,103 +247,104 @@ def _source_dataset(config: dict[str, Any]) -> str:
     return str(project.get("name") or project.get("job_id") or "spatial")
 
 
-def _primary_input_ref(config: dict[str, Any]) -> Path | None:
-    module_cfg = _module_cfg(config)
-    raw_cfg = module_cfg.get("raw") if isinstance(module_cfg.get("raw"), dict) else {}
-    base = Path(str(config.get("_config_path") or ".")).resolve().parent
-    value = (
-        module_cfg.get("input_h5ad")
-        or module_cfg.get("input_path")
-        or module_cfg.get("spaceranger_output")
-        or module_cfg.get("visium_dir")
-        or module_cfg.get("expression_matrix")
-        or module_cfg.get("count_matrix")
-        or raw_cfg.get("input_path")
-        or raw_cfg.get("matrix_path")
-        or raw_cfg.get("count_matrix")
+def _spatial_inputs(config: dict[str, Any]) -> tuple[Path | None, Path | None]:
+    remote = remote_input_key(config, "spatial")
+    if remote:
+        raise ValueError(f"remote_url_not_allowed:{remote}")
+    module = _module_cfg(config)
+    raw = module.get("raw") if isinstance(module.get("raw"), dict) else {}
+    base = Path(str(config["_config_path"])).resolve().parent if config.get("_config_path") else Path.cwd()
+    coordinate = module.get("coordinates") or module.get("coordinate_table") or raw.get("coordinates") or raw.get("coordinate_table")
+    explicit = (
+        module.get("input_h5ad") or module.get("input_path") or module.get("visium_dir") or module.get("spaceranger_output")
+        or raw.get("input_h5ad") or raw.get("input_path") or raw.get("visium_dir") or raw.get("spaceranger_output")
     )
-    return _resolve_path(base, value) if value else None
+    matrix = module.get("expression_matrix") or module.get("count_matrix") or raw.get("expression_matrix") or raw.get("count_matrix") or raw.get("matrix_path")
+    if explicit or matrix or coordinate:
+        primary = explicit or matrix
+        return local_input(base, primary) if primary else None, local_input(base, coordinate) if coordinate else None
+    if module.get("public_dataset") or module.get("validation_dataset"):
+        return public_visium_path(config), None
+    return None, None
+
+
+def _primary_input_ref(config: dict[str, Any]) -> Path | None:
+    return _spatial_inputs(config)[0]
 
 
 def _missing_input_reasons(config: dict[str, Any]) -> list[str]:
-    module_cfg = _module_cfg(config)
-    raw_cfg = module_cfg.get("raw") if isinstance(module_cfg.get("raw"), dict) else {}
-    if module_cfg.get("public_dataset") or module_cfg.get("validation_dataset"):
+    primary, coordinates = _spatial_inputs(config)
+    if primary is None:
+        return ["missing_expression_matrix" if coordinates is not None else "missing_spatial_input"]
+    if not primary.exists():
+        module = _module_cfg(config)
+        cached = (module.get("public_dataset") or module.get("validation_dataset")) and primary == public_visium_path(config)
+        return ["offline_spatial_cache_missing" if cached else "missing_spatial_input"]
+    if primary.suffix.lower() == ".h5ad" or primary.is_dir():
         return []
-    base = Path(str(config.get("_config_path") or ".")).resolve().parent
-    single = _primary_input_ref(config)
-    coordinates = module_cfg.get("coordinates") or module_cfg.get("coordinate_table") or raw_cfg.get("coordinates")
-    matrix = module_cfg.get("expression_matrix") or module_cfg.get("count_matrix") or raw_cfg.get("count_matrix")
-    if single is not None and single.suffix.lower() == ".h5ad":
-        return [] if single.exists() else [f"missing_input_h5ad:{single}"]
-    if coordinates or matrix:
-        reasons = []
-        if not coordinates:
-            reasons.append("missing_coordinate_table")
-        elif not _resolve_path(base, coordinates).exists():
-            reasons.append(f"missing_coordinate_table:{_resolve_path(base, coordinates)}")
-        if not matrix:
-            reasons.append("missing_expression_matrix")
-        elif not _resolve_path(base, matrix).exists():
-            reasons.append(f"missing_expression_matrix:{_resolve_path(base, matrix)}")
-        return reasons
-    return ["missing_spatial_input"]
-
-
-def _resolve_path(base: Path, value: Any) -> Path:
-    candidate = Path(str(value))
-    return candidate if candidate.is_absolute() else (base / candidate).resolve()
+    if coordinates is None or not coordinates.is_file():
+        return ["missing_coordinate_table"]
+    return []
 
 
 def _load_spatial_data(config: dict[str, Any]) -> dict[str, Any]:
-    module_cfg = _module_cfg(config)
-    raw_cfg = module_cfg.get("raw") if isinstance(module_cfg.get("raw"), dict) else {}
-    base = Path(str(config.get("_config_path") or ".")).resolve().parent
-    if module_cfg.get("public_dataset") or module_cfg.get("validation_dataset"):
-        return _load_public_visium(config)
-    single = _primary_input_ref(config)
-    if single is not None and single.suffix.lower() == ".h5ad":
-        return _load_h5ad(single)
-    coordinates = module_cfg.get("coordinates") or module_cfg.get("coordinate_table") or raw_cfg.get("coordinates")
-    matrix = module_cfg.get("expression_matrix") or module_cfg.get("count_matrix") or raw_cfg.get("count_matrix")
-    if coordinates and matrix:
-        return _load_matrix_and_coordinates(_resolve_path(base, matrix), _resolve_path(base, coordinates))
-    raise ValueError("No supported spatial input was configured.")
+    primary, coordinates = _spatial_inputs(config)
+    if primary is not None:
+        if primary.suffix.lower() == ".h5ad":
+            return _load_h5ad(primary)
+        if primary.is_dir():
+            return _load_visium_directory(primary)
+        if coordinates is not None:
+            return _load_matrix_and_coordinates(primary, coordinates)
+    raise ValueError("missing_spatial_input")
 
 
-def _load_public_visium(config: dict[str, Any]) -> dict[str, Any]:
-    module_cfg = _module_cfg(config)
-    platform_root = Path(str((config.get("project") or {}).get("server_root") or project_root()))
-    public_dir = Path(str(module_cfg.get("public_data_dir") or cache_root(platform_root) / "public_data" / "spatial"))
-    cache_dir = public_dir / "cache"
-    cache_dir.mkdir(parents=True, exist_ok=True)
-    os.environ.setdefault("XDG_CACHE_HOME", str(cache_dir / "xdg"))
-    os.environ.setdefault("POOCH_HOME", str(cache_dir / "pooch"))
-    import squidpy as sq
+def _load_visium_directory(path: Path) -> dict[str, Any]:
+    import scanpy as sc
+    from PIL import Image
 
-    adata_path = cache_dir / "anndata" / "visium_hne_adata.h5ad"
-    adata = sq.datasets.visium_hne_adata(path=adata_path)
+    root = path / "outs" if (path / "outs").is_dir() and not (path / "spatial").is_dir() else path
+    spatial_dir = root / "spatial"
+    headered = spatial_dir / "tissue_positions.csv"
+    columns = ["barcode", "in_tissue", "array_row", "array_col", "pxl_row_in_fullres", "pxl_col_in_fullres"]
+    positions = (pd.read_csv(headered) if headered.is_file() else
+                 pd.read_csv(spatial_dir / "tissue_positions_list.csv", header=None, names=columns))
+    positions = positions.set_index("barcode", verify_integrity=True)
+    adata = sc.read_10x_h5(root / "filtered_feature_bc_matrix.h5")
     adata.var_names_make_unique()
-    data = _data_from_anndata(adata, source="squidpy.datasets.visium_hne_adata")
-    data["adata"] = adata
-    return data
+    shared = adata.obs_names[adata.obs_names.isin(positions.index)]
+    if shared.empty:
+        raise ValueError("visium_matrix_and_positions_have_no_shared_barcodes")
+    adata = adata[shared].copy()
+    adata.obs = adata.obs.join(positions)
+    adata.obsm["spatial"] = adata.obs[["pxl_col_in_fullres", "pxl_row_in_fullres"]].to_numpy(dtype=float)
+    scale_path = spatial_dir / "scalefactors_json.json"
+    scales = json.loads(scale_path.read_text()) if scale_path.is_file() else {}
+    images = {}
+    for key in ("hires", "lowres"):
+        image_path = spatial_dir / f"tissue_{key}_image.png"
+        if image_path.is_file() and f"tissue_{key}_scalef" in scales:
+            with Image.open(image_path) as image:
+                images[key] = np.asarray(image.convert("RGB"))
+    if images:
+        adata.uns["spatial"] = {path.name: {"images": images, "scalefactors": scales}}
+    return _data_from_anndata(adata, source=str(path))
 
 
 def _load_h5ad(path: Path) -> dict[str, Any]:
     import anndata as ad
 
     adata = ad.read_h5ad(path)
-    data = _data_from_anndata(adata, source=str(path))
-    data["adata"] = adata
-    return data
+    adata.var_names_make_unique()
+    return _data_from_anndata(adata, source=str(path))
 
 
 def _data_from_anndata(adata, *, source: str) -> dict[str, Any]:
     if "spatial" not in adata.obsm:
         raise ValueError("Input AnnData does not contain obsm['spatial'].")
-    matrix = _to_dense(adata.X)
+    matrix = adata.X.tocsr() if hasattr(adata.X, "tocsr") else np.asarray(adata.X)
     coords = np.asarray(adata.obsm["spatial"], dtype=float)
-    if matrix.ndim != 2:
+    if matrix.ndim != 2 or coords.shape != (matrix.shape[0], 2) or not np.isfinite(coords).all():
         raise ValueError("Spatial expression matrix must be two-dimensional.")
     obs = adata.obs.copy()
     if "total_counts" not in obs.columns:
@@ -347,11 +356,12 @@ def _data_from_anndata(adata, *, source: str) -> dict[str, Any]:
     return {
         "spots": adata.obs_names.astype(str).tolist(),
         "features": adata.var_names.astype(str).tolist(),
-        "matrix": np.asarray(matrix, dtype=float),
+        "matrix": matrix,
         "coords": coords,
         "obs": obs,
         "source": source,
-        "image_status": "spatial_image_available" if isinstance(adata.uns.get("spatial"), dict) and adata.uns.get("spatial") else "image_not_required_for_mvp_or_not_provided",
+        "spatial": adata.uns.get("spatial") or {},
+        "image_status": "spatial_image_available" if _histology(adata.uns.get("spatial") or {}) else "image_not_provided",
     }
 
 
@@ -364,7 +374,8 @@ def _load_matrix_and_coordinates(matrix_path: Path, coordinates_path: Path) -> d
     if not spot_col or not x_col or not y_col:
         raise ValueError("Coordinate table must include spot_id/barcode and x/y or pxl_col/pxl_row columns.")
     coords = coords.set_index(spot_col)
-    shared = [spot for spot in matrix.columns.astype(str) if spot in set(coords.index.astype(str))]
+    coords.index = coords.index.astype(str)
+    shared = matrix.columns.astype(str).intersection(coords.index, sort=False).tolist()
     if not shared:
         raise ValueError("Expression matrix and coordinates have no shared spot barcodes.")
     selected_coords = coords.loc[shared]
@@ -576,7 +587,7 @@ def _obs_value(obs: pd.DataFrame, spot: str, column: str, default: Any) -> Any:
     return default
 
 
-def _write_spatial_figures(*, tables_dir: Path, figures_dir: Path) -> dict[str, str]:
+def _write_spatial_figures(*, tables_dir: Path, figures_dir: Path, data: dict[str, Any], vector_export: bool = False) -> dict[str, str]:
     tokens = apply_clinical_journal_style()
     qc = pd.read_csv(tables_dir / "spatial_qc.tsv", sep="\t")
     meta = pd.read_csv(tables_dir / "spot_metadata.tsv", sep="\t")
@@ -595,16 +606,17 @@ def _write_spatial_figures(*, tables_dir: Path, figures_dir: Path) -> dict[str, 
     save_figure(qc_path, style=tokens)
 
     cluster_path = figures_dir / "spatial_cluster.png"
-    # Reconstruct a stable visual grouping from coordinates when per-spot domains are not explicitly written.
-    codes = pd.qcut(merged["pxl_col"].rank(method="first"), q=min(8, max(2, len(merged) // 100 + 1)), duplicates="drop").cat.codes
-    plt.figure(figsize=(6, 5))
-    plt.scatter(merged["pxl_col"], merged["pxl_row"], c=codes, s=8, cmap="tab20")
-    plt.gca().invert_yaxis()
-    plt.axis("equal")
-    plt.axis("off")
-    plt.title("Spatial Domains")
-    plt.tight_layout()
-    save_figure(cluster_path, style=tokens)
+    fig, ax = plt.subplots(figsize=(7, 6))
+    x, y = _spatial_axes(ax, data)
+    group = pd.Categorical(data["domains"])
+    color = plt.get_cmap("tab20", max(1, len(group.categories)))
+    for index, label in enumerate(group.categories):
+        mask = group.codes == index
+        ax.scatter(x[mask], y[mask], s=9, color=color(index), label=str(label), alpha=0.85, linewidths=0)
+    ax.legend(loc="upper left", bbox_to_anchor=(1, 1), frameon=False, markerscale=1.6)
+    ax.set_title("Spatial domains")
+    fig.tight_layout()
+    atlas = _save_spatial_map(cluster_path, tokens, vector_export)
 
     domain_path = figures_dir / "domain_map.png"
     plt.figure(figsize=(6, 4))
@@ -615,7 +627,57 @@ def _write_spatial_figures(*, tables_dir: Path, figures_dir: Path) -> dict[str, 
     plt.title("Domain Summary")
     plt.tight_layout()
     save_figure(domain_path, style=tokens)
-    return {"spatial_qc_plot": str(qc_path), "spatial_cluster": str(cluster_path), "domain_map": str(domain_path)}
+    return {"spatial_qc_plot": str(qc_path), "domain_map": str(domain_path), **atlas}
+
+
+def _histology(spatial: dict) -> tuple[np.ndarray, float] | None:
+    if len(spatial) == 1:
+        library = next(iter(spatial.values()))
+        for resolution in ("hires", "lowres"):
+            image = library.get("images", {}).get(resolution)
+            scale = library.get("scalefactors", {}).get(f"tissue_{resolution}_scalef")
+            if image is not None and scale is not None and float(scale) > 0:
+                return np.asarray(image), float(scale)
+    return None
+
+
+def _spatial_axes(ax, data: dict[str, Any]) -> np.ndarray:
+    xy = np.asarray(data["coords"], dtype=float)
+    histology = _histology(data.get("spatial", {}))
+    if histology is not None:
+        image, scale = histology
+        ax.imshow(image, origin="upper")
+        xy = xy * scale
+    else:
+        ax.invert_yaxis()
+    ax.set_aspect("equal")
+    ax.set_axis_off()
+    return xy.T
+
+
+def _save_spatial_map(path: Path, tokens: dict, vector_export: bool) -> dict[str, str]:
+    save_figure(path, style=tokens, close=not vector_export)
+    figures = {path.stem: str(path)}
+    if vector_export:
+        vector = path.parent / "vector" / path.with_suffix(".svg").name
+        save_figure(vector, style=tokens, formats=("svg",))
+        figures[f"{path.stem}_svg"] = str(vector)
+    return figures
+
+
+def _write_moran_gene_map(data: dict[str, Any], autocorr: pd.DataFrame, path: Path, vector_export: bool) -> dict[str, str]:
+    tokens = apply_clinical_journal_style()
+    top = autocorr.head(4)
+    fig, axes = plt.subplots(1, len(top), figsize=(4.4 * len(top), 4.2), squeeze=False)
+    lookup = {name: index for index, name in enumerate(data["features"])}
+    for ax, row in zip(axes[0], top.itertuples()):
+        x, y = _spatial_axes(ax, data)
+        expression = _to_dense(data["matrix"][:, lookup[str(row.feature_id)]]).reshape(-1)
+        points = ax.scatter(x, y, c=expression, cmap="magma", alpha=0.85, s=9, linewidths=0)
+        ax.set_title(f"{row.feature_id}   Moran's I={row.moran_i:.3f}")
+        fig.colorbar(points, ax=ax, shrink=0.65, label="Expression (input scale)")
+    fig.tight_layout()
+    return _save_spatial_map(path, tokens, vector_export)
 
 
 def _run_spatial_neighborhood_backend(
@@ -626,6 +688,8 @@ def _run_spatial_neighborhood_backend(
     analysis_fields: dict[str, Any],
     input_artifact: str,
     source_dataset: str,
+    threads: int = 1,
+    vector_export: bool = False,
 ) -> dict[str, dict[str, str]]:
     backend_id = "spatial.neighborhood.squidpy"
     autocorr_path = tables_dir / "spatial_autocorrelation.tsv"
@@ -636,6 +700,7 @@ def _run_spatial_neighborhood_backend(
     versions_path = tables_dir / "spatial_neighborhood_backend_versions.tsv"
     autocorr_fig = figures_dir / "spatial_autocorrelation.png"
     marker_fig = figures_dir / "domain_marker_preview_heatmap.png"
+    moran_map = figures_dir / "moran_gene_spatial_map.png"
     object_path = tables_dir.parents[2] / "objects" / "spatial" / "spatial_neighborhood_backend.json"
     artifacts = {
         "tables": {
@@ -651,14 +716,14 @@ def _run_spatial_neighborhood_backend(
     }
     warning = "Spatial neighborhood/autocorrelation is statistical evidence; deconvolution and cell-cell communication still require a reference."
     coords = np.asarray(data.get("coords"), dtype=float)
-    matrix = np.asarray(data.get("matrix"), dtype=float)
+    matrix = data["matrix"]
     if coords.ndim != 2 or coords.shape[0] < 3 or matrix.ndim != 2 or matrix.shape[0] != coords.shape[0]:
         reason = f"insufficient_spatial_coordinates_or_matrix:spots={coords.shape[0] if coords.ndim == 2 else 0}"
         _write_spatial_neighborhood_skip(autocorr_path, enrichment_path, marker_path, status_path, manifest_path, versions_path, autocorr_fig, marker_fig, object_path, backend_id, analysis_fields, reason, warning)
         return artifacts
     squidpy_result = _run_squidpy_neighborhood(
         data=data, analysis_fields=analysis_fields, backend_id=backend_id,
-        warning=warning, input_artifact=input_artifact, source_dataset=source_dataset,
+        warning=warning, input_artifact=input_artifact, source_dataset=source_dataset, threads=threads,
     )
     if squidpy_result is not None:
         autocorr, enrichment, markers, squidpy_version = squidpy_result
@@ -667,6 +732,7 @@ def _run_spatial_neighborhood_backend(
         markers.to_csv(marker_path, sep="\t", index=False)
         _write_spatial_neighborhood_status(status_path, backend_id, "ready", "", analysis_fields, warning, coords.shape[0], 0)
         _write_spatial_neighborhood_versions(versions_path, backend_id, execution_mode="real_squidpy_gr", squidpy_version=squidpy_version)
+        artifacts["figures"].update(_write_moran_gene_map(data, autocorr, moran_map, vector_export))
         _write_spatial_neighborhood_manifest(manifest_path, backend_id, "ready", "", analysis_fields, warning, artifacts)
         object_path.write_text(json.dumps({"backend_id": backend_id, "status": "ready", "execution_mode": "real_squidpy_gr", "squidpy_version": squidpy_version, "top_autocorrelation": autocorr.head(100).to_dict(orient="records"), "method_boundary": warning}, indent=2, ensure_ascii=False), encoding="utf-8")
         _write_spatial_autocorr_plot(autocorr, autocorr_fig)
@@ -681,6 +747,7 @@ def _run_spatial_neighborhood_backend(
     markers.to_csv(marker_path, sep="\t", index=False)
     _write_spatial_neighborhood_status(status_path, backend_id, "ready", "", analysis_fields, warning, coords.shape[0], len(neighbor_pairs))
     _write_spatial_neighborhood_versions(versions_path, backend_id)
+    artifacts["figures"].update(_write_moran_gene_map(data, autocorr, moran_map, vector_export))
     _write_spatial_neighborhood_manifest(manifest_path, backend_id, "ready", "", analysis_fields, warning, artifacts)
     object_path.write_text(json.dumps({"backend_id": backend_id, "status": "ready", "top_autocorrelation": autocorr.head(100).to_dict(orient="records"), "method_boundary": warning}, indent=2, ensure_ascii=False), encoding="utf-8")
     _write_spatial_autocorr_plot(autocorr, autocorr_fig)
@@ -717,6 +784,7 @@ def _run_squidpy_neighborhood(
     warning: str,
     input_artifact: str,
     source_dataset: str,
+    threads: int = 1,
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, str] | None:
     """Real squidpy.gr neighborhood/autocorrelation, or None to fall back.
 
@@ -727,27 +795,34 @@ def _run_squidpy_neighborhood(
         return None
     try:
         import anndata as ad
-        import squidpy as sq
-        try:
-            from scipy.sparse import csr_matrix
-        except ImportError:  # Allow lightweight AnnData stand-ins in minimal environments.
-            csr_matrix = None
+        from scipy import sparse
 
-        matrix = np.asarray(data.get("matrix"), dtype=float)
-        coords = np.asarray(data.get("coords"), dtype=float)
-        features = list(map(str, data["features"]))
-        obs = pd.DataFrame({"spot": [str(x) for x in data.get("spots", range(coords.shape[0]))]}, index=[str(x) for x in data.get("spots", range(coords.shape[0]))])
-        adata_x = csr_matrix(matrix) if csr_matrix is not None else matrix
-        adata = ad.AnnData(X=adata_x, obs=obs)
-        adata.var_names = features
+        with redirect_stdout(sys.stderr):
+            import squidpy as sq
+        matrix = data["matrix"]
+        coords = np.asarray(data["coords"], dtype=float)
+        features = np.asarray(data["features"], dtype=str)
+        sums = np.asarray(matrix.sum(axis=0)).reshape(-1)
+        detected = np.asarray((matrix != 0).sum(axis=0)).reshape(-1)
+        valid = np.flatnonzero((detected >= min(5, matrix.shape[0])) & (sums > 0))
+        if not valid.size:
+            return None
+        # Bound the permutation test to the highest-total detected genes.
+        selected = valid[np.argsort(-sums[valid].astype(float), kind="stable")[:300]]
+        spots = list(map(str, data.get("spots", range(len(coords)))))
+        obs = pd.DataFrame({"cluster": pd.Categorical(data.get("domains", ["unassigned"] * len(spots)))}, index=spots)
+        adata = ad.AnnData(X=sparse.csr_matrix(matrix[:, selected]), obs=obs)
+        adata.var_names = features[selected]
         adata.obsm["spatial"] = coords
-        with _thread_budget():
-            sq.gr.spatial_neighbors(adata, coord_type="generic", n_neighs=min(6, max(1, coords.shape[0] - 1)))
-            sq.gr.spatial_autocorr(adata, mode="moran", n_perms=100, n_jobs=1, seed=0)
+        # Squidpy graph messages share stdout with the Ultimate JSON CLI.
+        with redirect_stdout(sys.stderr), apply_thread_budget(effective_thread_budget({})):
+            sq.gr.spatial_neighbors(adata, coord_type="generic", n_neighs=min(6, len(coords) - 1))
+            sq.gr.spatial_autocorr(adata, mode="moran", n_perms=100, n_jobs=threads, seed=0, show_progress_bar=False)
+            enrichment = _squidpy_nhood_enrichment(adata, sq, backend_id, analysis_fields, warning, threads)
         moran = adata.uns.get("moranI")
         if not isinstance(moran, pd.DataFrame) or moran.empty:
             return None
-        autocorr = moran.reset_index().rename(columns={"index": "feature_id"})
+        autocorr = moran.rename_axis("feature_id").reset_index()
         if "moran_i" not in autocorr.columns and "I" in autocorr.columns:
             autocorr["moran_i"] = pd.to_numeric(autocorr["I"], errors="coerce")
         if "moran_i" in autocorr.columns:
@@ -757,7 +832,6 @@ def _run_squidpy_neighborhood(
         autocorr["execution_mode"] = "real_squidpy_gr"
         autocorr["analysis_level"] = str(analysis_fields.get("analysis_level") or "smoke_backend")
         autocorr["method_boundary"] = warning
-        enrichment = _squidpy_nhood_enrichment(adata, sq, backend_id, analysis_fields, warning)
         try:
             markers = _domain_marker_preview(data, analysis_fields, input_artifact, source_dataset, backend_id, warning)
         except (KeyError, ValueError, TypeError):
@@ -779,19 +853,10 @@ def _run_squidpy_neighborhood(
         return None
 
 
-def _squidpy_nhood_enrichment(adata, sq, backend_id: str, analysis_fields: dict[str, Any], warning: str) -> pd.DataFrame:
-    """Run nhood_enrichment on a categorical cluster label if one is derivable."""
-    clusters = None
-    for key in ("cluster", "domain", "cell_type"):
-        if key in adata.obs:
-            clusters = adata.obs[key].astype(str).to_numpy()
-            break
-    if clusters is None:
-        n = adata.n_obs
-        clusters = np.array([f"c{idx % 4}" for idx in range(n)])
-        adata.obs["cluster"] = pd.Categorical(clusters)
+def _squidpy_nhood_enrichment(adata, sq, backend_id: str, analysis_fields: dict[str, Any], warning: str, threads: int = 1) -> pd.DataFrame:
+    clusters = adata.obs["cluster"].astype(str).to_numpy()
     try:
-        sq.gr.nhood_enrichment(adata, cluster_key="cluster", n_perms=100, n_jobs=1, seed=0, show_progress_bar=False)
+        sq.gr.nhood_enrichment(adata, cluster_key="cluster", n_perms=100, n_jobs=threads, seed=0, show_progress_bar=False)
         zscore = adata.uns.get("cluster_nhood_enrichment", {}).get("zscore")
         if zscore is None:
             raise KeyError("zscore")
@@ -806,24 +871,11 @@ def _squidpy_nhood_enrichment(adata, sq, backend_id: str, analysis_fields: dict[
         long["permutation_pvalue_note"] = "zscore from real squidpy permutation (n_perms=100); enrichment p-values follow the same permutation"
         long["analysis_level"] = str(analysis_fields.get("analysis_level") or "smoke_backend")
         return long
-    except Exception:
+    except Exception as exc:
         return pd.DataFrame(
             [{"backend_id": backend_id, "cluster": "not_available", "neighbor_cluster": "not_available", "zscore": np.nan,
-              "execution_mode": "real_squidpy_gr", "method_boundary": warning}]
+              "execution_mode": "skipped", "reason": f"squidpy_nhood_failed:{type(exc).__name__}", "method_boundary": warning}]
         )
-
-
-class _thread_budget:
-    """Apply the run-wide CPU budget around squidpy calls."""
-
-    def __enter__(self):
-        from ultimate.runtime import apply_thread_budget, thread_budget
-
-        self._ctx = apply_thread_budget(thread_budget({}))
-        return self._ctx.__enter__()
-
-    def __exit__(self, exc_type, exc, tb):
-        return self._ctx.__exit__(exc_type, exc, tb)
 
 
 def _neighbor_pairs(coords: np.ndarray) -> list[tuple[int, int, float]]:
@@ -845,16 +897,16 @@ def _neighbor_pairs(coords: np.ndarray) -> list[tuple[int, int, float]]:
 
 
 def _spatial_autocorrelation(data: dict[str, Any], pairs: list[tuple[int, int, float]], analysis_fields: dict[str, Any], input_artifact: str, source_dataset: str, backend_id: str, warning: str) -> pd.DataFrame:
-    matrix = np.asarray(data["matrix"], dtype=float)
+    matrix = data["matrix"]
     features = list(map(str, data["features"]))
-    totals = matrix.sum(axis=0)
+    totals = np.asarray(matrix.sum(axis=0)).reshape(-1).astype(float)
     selected = np.argsort(totals)[::-1][: min(80, len(features))]
     rows = []
     neighbor_map: dict[int, list[int]] = {}
     for i, j, _distance in pairs:
         neighbor_map.setdefault(i, []).append(j)
     for idx in selected:
-        values = matrix[:, int(idx)].astype(float)
+        values = _to_dense(matrix[:, int(idx)]).reshape(-1)
         centered = values - values.mean()
         denom = float(np.sum(centered**2))
         if denom == 0 or not neighbor_map:
@@ -913,7 +965,7 @@ def _neighborhood_enrichment(data: dict[str, Any], pairs: list[tuple[int, int, f
 
 
 def _domain_marker_preview(data: dict[str, Any], analysis_fields: dict[str, Any], input_artifact: str, source_dataset: str, backend_id: str, warning: str) -> pd.DataFrame:
-    matrix = np.asarray(data["matrix"], dtype=float)
+    matrix = data["matrix"]
     domains = np.asarray(data["domains"]).astype(str)
     features = list(map(str, data["features"]))
     rows = []
@@ -921,8 +973,8 @@ def _domain_marker_preview(data: dict[str, Any], analysis_fields: dict[str, Any]
         mask = domains == domain
         if mask.sum() == 0:
             continue
-        in_mean = matrix[mask].mean(axis=0)
-        out_mean = matrix[~mask].mean(axis=0) if (~mask).sum() else np.zeros_like(in_mean)
+        in_mean = np.asarray(matrix[mask].mean(axis=0)).reshape(-1)
+        out_mean = np.asarray(matrix[~mask].mean(axis=0)).reshape(-1) if (~mask).any() else np.zeros_like(in_mean)
         score = np.log2((in_mean + 0.1) / (out_mean + 0.1))
         for idx in np.argsort(score)[::-1][:15]:
             row = _base_fields(analysis_fields, input_artifact, source_dataset)
@@ -1091,11 +1143,13 @@ def _write_spatial_object(*, objects_dir: Path, data: dict[str, Any], max_spots:
         obs["spatial_domain"] = np.asarray(data["domains"], dtype=str)
         obs = obs.iloc[selected].copy()
         adata = ad.AnnData(
-            X=np.asarray(data["matrix"], dtype=float)[selected],
+            X=data["matrix"][selected],
             obs=obs,
             var=pd.DataFrame(index=list(map(str, data["features"]))),
         )
         adata.obsm["spatial"] = np.asarray(data["coords"], dtype=float)[selected]
+        if data.get("spatial"):
+            adata.uns["spatial"] = data["spatial"]
         adata.uns["spatial_backend_warning"] = SPATIAL_WARNING
         adata.write_h5ad(object_path)
         status = "h5ad_written"

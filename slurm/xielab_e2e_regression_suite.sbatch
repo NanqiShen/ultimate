@@ -25,6 +25,7 @@
 #   5. refresh validation-index and audit-production
 #   6. Salmon quant -> tximport -> DESeq2_tximport -> fgsea
 #   7. CopyKAT + inferCNV -> heatmap and fractional-count rejection
+#   8. Visium H&E, ATAC fragments QC, and paired Multiome cis linkage
 #
 # Raw FASTQ/data under /dshare/xielab/rawdata is strictly read-only; nothing here
 # ever writes there, and no proxy or network download is configured.
@@ -376,6 +377,18 @@ for module in rnaseq tumor_sc; do
   fi
 done
 
+# ---------------------------------------------------------------- stage 8
+for module in spatial scatac multiome; do
+  stage="08_$module"
+  if "$SCRN_ENV/bin/python" "$PROJECT_ROOT/scripts/xielab_multiomics_real.py" "$WORK/$stage" \
+      --case "$module" --allow-fixture > "$LOGS/$stage.log" 2>&1; then
+    input_mode=$(awk -F= '/^validation_input=/ {print $2; exit}' "$LOGS/$stage.log")
+    record "$stage" ready "$LOGS/$stage.log" "$input_mode"
+  else
+    record "$stage" failed "$LOGS/$stage.log" "multiomics backend or artifact verification failed"
+  fi
+done
+
 "$PY" - "$RESULTS" "$REPORT" "$E2E_DIR" <<'PY'
 import sys
 from datetime import datetime, timezone
@@ -414,7 +427,7 @@ PY
 echo "[xielab_e2e] done. Report: $REPORT"
 
 # Strict exit contract (M6):
-#   This seven-stage suite is an *auxiliary* regression. It fails whenever any
+#   This eight-stage suite is an *auxiliary* regression. It fails whenever any
 #   stage is not `ready`: a skipped or blocked stage means the evidence the suite
 #   claims to produce was never actually produced, so exiting 0 would report a
 #   false pass. Set ULTIMATE_E2E_ALLOW_SKIP=1 only for a deliberate dry run.

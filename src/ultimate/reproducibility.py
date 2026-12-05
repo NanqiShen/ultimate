@@ -18,6 +18,7 @@ from typing import Any
 import yaml
 
 from ultimate.paths import environment_root
+from ultimate.multiomics_inputs import INPUTS_BY_MODULE, is_remote_input, public_visium_path, remote_input_key, tss_reference_path
 from ultimate.scrna_priors import PRIOR_NAMES, is_remote_prior, prior_location
 
 
@@ -26,6 +27,9 @@ INPUT_PATH_KEYS = (
     "samplesheet",
     "input_matrix",
     "input_h5ad",
+    "input_h5",
+    "input_h5mu",
+    "tss_reference",
     "celltypist_model",
     "salmon_quant_dir",
     "quant_dir",
@@ -220,12 +224,22 @@ def _write_input_checksums(manifest: dict[str, Any], path: Path, *, checksum_max
     rows = []
     seen: set[str] = set()
     for key, value in candidates:
+        if is_remote_input(value):
+            continue
         item = Path(str(value))
         marker = f"{key}:{item}"
         if marker in seen:
             continue
         seen.add(marker)
         rows.append(_checksum_row(key, item, checksum_max_bytes=checksum_max_bytes))
+        if key.startswith("modules.spatial.") and item.is_dir() and not key.endswith("public_data_dir"):
+            root = item / "outs" if (item / "outs").is_dir() and not (item / "spatial").is_dir() else item
+            for relative in ("filtered_feature_bc_matrix.h5", "spatial/tissue_positions.csv",
+                             "spatial/tissue_positions_list.csv", "spatial/scalefactors_json.json",
+                             "spatial/tissue_hires_image.png", "spatial/tissue_lowres_image.png"):
+                child = root / relative
+                if child.is_file():
+                    rows.append(_checksum_row(f"{key}.{relative}", child, checksum_max_bytes=checksum_max_bytes))
     _write_tsv(path, rows, ("key", "path", "exists", "kind", "size_bytes", "sha256", "checksum_status"))
     return path
 
@@ -267,7 +281,8 @@ def _collect_input_paths(config: dict[str, Any]) -> list[tuple[str, Any]]:
     for module_name, module_cfg in (config.get("modules") or {}).items():
         if not isinstance(module_cfg, dict):
             continue
-        for key in INPUT_PATH_KEYS:
+        keys = dict.fromkeys((*INPUT_PATH_KEYS, *INPUTS_BY_MODULE.get(module_name, ())))
+        for key in keys:
             if module_cfg.get(key):
                 value = module_cfg[key]
                 qualified = f"modules.{module_name}.{key}"
@@ -277,9 +292,23 @@ def _collect_input_paths(config: dict[str, Any]) -> list[tuple[str, Any]]:
                         rows.append((f"{qualified}.{quant.parent.name}", quant))
         raw_cfg = module_cfg.get("raw")
         if isinstance(raw_cfg, dict):
-            for key in INPUT_PATH_KEYS:
+            for key in keys:
                 if raw_cfg.get(key):
                     rows.append((f"modules.{module_name}.raw.{key}", raw_cfg[key]))
+        if not module_cfg.get("enabled") or module_name not in INPUTS_BY_MODULE or remote_input_key(config, module_name):
+            continue
+        if module_name == "spatial" and (module_cfg.get("public_dataset") or module_cfg.get("validation_dataset")):
+            from ultimate.spatial_backend import _primary_input_ref
+
+            selected = _primary_input_ref(config)
+            cached = public_visium_path(config)
+            if selected == cached:
+                rows.append(("runtime_cache.visium", cached))
+        if module_name in {"scatac", "multiome"}:
+            tss = tss_reference_path(config, module_name)
+            if not any(str(value) == str(tss) for _, value in rows):
+                key = "resources.tss_reference" if (config.get("resources") or {}).get("tss_reference") else f"runtime_cache.{module_name}.tss_reference"
+                rows.append((key, tss))
     return rows
 
 

@@ -28,6 +28,8 @@ from ultimate.modules.common import (
     write_module_report_bundle,
     write_tool_coverage_table,
 )
+from ultimate.multiomics_inputs import local_input, remote_input_key, tss_reference_path
+from ultimate.scatac_fragments import fragment_length_table, measure_fragments, tss_profile_table
 from ultimate.plot_style import apply_clinical_journal_style, save_figure
 
 
@@ -63,10 +65,13 @@ def run_scatac_backend(*, config: dict[str, Any], output_dir: Path, samples: pd.
         directory.mkdir(parents=True, exist_ok=True)
 
     module_cfg = _module_cfg(config)
-    input_ref = _primary_input_ref(config)
-    missing_inputs = _missing_input_reasons(config)
+    remote = remote_input_key(config, module_name)
+    input_ref = None if remote else _primary_input_ref(config)
+    missing_inputs = [f"remote_url_not_allowed:{remote}"] if remote else _missing_input_reasons(config)
     is_stub = bool(missing_inputs)
     status = "partial:scatac_inputs_missing" if missing_inputs else "complete_scatac_peak_matrix_backend"
+    if remote:
+        status = "partial:remote_url_not_allowed"
     public_dataset = bool(module_cfg.get("public_dataset") or module_cfg.get("validation_dataset") or module_cfg.get("validated_backend"))
     try:
         level = classify_analysis_level(
@@ -105,6 +110,16 @@ def run_scatac_backend(*, config: dict[str, Any], output_dir: Path, samples: pd.
             embedding, clusters = _lsi_embedding_and_clusters(data["matrix"])
             data["embedding"] = embedding
             data["clusters"] = clusters
+            fragments_path = _fragments_path(config)
+            tss_path = tss_reference_path(config, module_name)
+            try:
+                metrics = measure_fragments(fragments_path, data["barcodes"], data["peaks"], tss_path,
+                                            int(module_cfg["max_fragment_records"]) if module_cfg.get("max_fragment_records") is not None else None)
+            except (OSError, ValueError) as exc:
+                metrics = measure_fragments(None, data["barcodes"], data["peaks"], tss_path)
+                metrics.fragment_status = f"fragment_qc_failed:{type(exc).__name__}"
+                metrics.frip_status = metrics.tss_status = metrics.fragment_status
+                warnings.append(metrics.fragment_status)
             artifacts["tables"].update(
                 _write_scatac_tables(
                     tables_dir=tables_dir,
@@ -112,10 +127,12 @@ def run_scatac_backend(*, config: dict[str, Any], output_dir: Path, samples: pd.
                     analysis_fields=level_fields,
                     input_artifact=str(input_ref or ""),
                     source_dataset=_source_dataset(config),
-                    fragments_path=_fragments_path(config),
+                    fragments_path=fragments_path,
+                    tss_path=tss_path,
+                    metrics=metrics,
                 )
             )
-            artifacts["figures"].update(_write_scatac_figures(tables_dir=tables_dir, figures_dir=figures_dir))
+            artifacts["figures"].update(_write_scatac_figures(tables_dir=tables_dir, figures_dir=figures_dir, metrics=metrics))
             if "scatac.motif.chromvar_signac" in active_backend_ids:
                 chromvar_artifacts = _run_chromvar_signac_backend(
                     config=config,
@@ -237,7 +254,7 @@ def _backend_execution_rows(
     rows = [
         {
             "backend_id": SCATAC_BACKEND_ID,
-            "status": "ready" if not status.startswith("partial") else "skipped",
+            "status": "blocked" if status == "partial:remote_url_not_allowed" else "skipped" if status.startswith("partial") else "ready",
             "analysis_level": analysis_fields.get("analysis_level") or "smoke_backend",
             "delivery_allowed": bool(analysis_fields.get("delivery_allowed") is True and not status.startswith("partial")),
             "validation_evidence_allowed": bool(analysis_fields.get("validation_evidence_allowed") is True and not status.startswith("partial")),
@@ -345,7 +362,7 @@ def _fragments_path(config: dict[str, Any]) -> Path | None:
     module_cfg = _module_cfg(config)
     raw_cfg = module_cfg.get("raw") if isinstance(module_cfg.get("raw"), dict) else {}
     base = Path(str(config.get("_config_path") or ".")).resolve().parent
-    value = module_cfg.get("fragments") or raw_cfg.get("fragments")
+    value = module_cfg.get("fragments") or raw_cfg.get("fragments") or module_cfg.get("atac_fragments") or raw_cfg.get("atac_fragments")
     return _resolve_path(base, value) if value else None
 
 
@@ -357,8 +374,7 @@ def _missing_input_reasons(config: dict[str, Any]) -> list[str]:
 
 
 def _resolve_path(base: Path, value: Any) -> Path:
-    candidate = Path(str(value))
-    return candidate if candidate.is_absolute() else (base / candidate).resolve()
+    return local_input(base, value)
 
 
 def _load_scatac_data(config: dict[str, Any]) -> dict[str, Any]:
@@ -388,6 +404,15 @@ def _load_10x_atac_h5(path: Path) -> dict[str, Any]:
         shape = tuple(int(x) for x in group["shape"][:])
         matrix = sparse.csc_matrix((group["data"][:], group["indices"][:], group["indptr"][:]), shape=shape).T.tocsr()
         barcodes = _decode(group["barcodes"][:])
+        if features is not None and "feature_type" in features:
+            types = _decode(features["feature_type"][:])
+            mask = np.array([kind.strip().lower() in {"peaks", "peak", "atac"} for kind in types])
+            if mask.any():
+                matrix = matrix[:, mask].tocsr()
+                feature_names = np.asarray(feature_names)[mask].tolist()
+                feature_ids = np.asarray(feature_ids)[mask].tolist()
+            elif any(kind.strip().lower() == "gene expression" for kind in types):
+                raise ValueError("10x H5 has Gene Expression features but no Peaks")
     return {"barcodes": barcodes, "peaks": feature_names, "peak_ids": feature_ids, "matrix": matrix, "source": str(path)}
 
 
@@ -484,15 +509,19 @@ def _lsi_embedding_and_clusters(matrix: Any) -> tuple[np.ndarray, np.ndarray]:
         return embedding, clusters
 
 
-def _write_scatac_tables(*, tables_dir: Path, data: dict[str, Any], analysis_fields: dict[str, Any], input_artifact: str, source_dataset: str, fragments_path: Path | None) -> dict[str, str]:
+def _write_scatac_tables(*, tables_dir: Path, data: dict[str, Any], analysis_fields: dict[str, Any], input_artifact: str, source_dataset: str, fragments_path: Path | None, tss_path: Path, metrics) -> dict[str, str]:
     total_counts, detected_peaks = _axis_sums(data["matrix"])
     peak_counts = _feature_sums(data["matrix"])
     paths = {}
-    paths["cell_qc"] = _write_tsv(_cell_qc(data, total_counts, detected_peaks, analysis_fields, input_artifact, source_dataset), tables_dir / "cell_qc.tsv")
-    paths["fragment_qc"] = _write_tsv(_fragment_qc(data, total_counts, fragments_path, analysis_fields, input_artifact, source_dataset), tables_dir / "fragment_qc.tsv")
+    paths["cell_qc"] = _write_tsv(_cell_qc(data, total_counts, detected_peaks, analysis_fields, input_artifact, source_dataset, metrics), tables_dir / "cell_qc.tsv")
+    paths["fragment_qc"] = _write_tsv(_fragment_qc(data, fragments_path, tss_path, analysis_fields, input_artifact, source_dataset, metrics), tables_dir / "fragment_qc.tsv")
+    if metrics.counts.sum():
+        paths["fragment_size_distribution"] = _write_tsv(fragment_length_table(metrics), tables_dir / "fragment_size_distribution.tsv")
+    if metrics.tss_status == "computed_from_fragments":
+        paths["tss_enrichment_profile"] = _write_tsv(tss_profile_table(metrics), tables_dir / "tss_enrichment_profile.tsv")
     paths["peak_matrix_summary"] = _write_tsv(_peak_matrix_summary(data, peak_counts, analysis_fields, input_artifact, source_dataset), tables_dir / "peak_matrix_summary.tsv")
-    paths["tss_handoff"] = _write_tsv(_qc_handoff("tss_handoff", "fragments.tsv.gz + genome annotation required", analysis_fields, input_artifact, source_dataset, fragments_path), tables_dir / "tss_handoff.tsv")
-    paths["frip_handoff"] = _write_tsv(_qc_handoff("frip_handoff", "fragments.tsv.gz + peaks.bed required", analysis_fields, input_artifact, source_dataset, fragments_path), tables_dir / "frip_handoff.tsv")
+    paths["tss_handoff"] = _write_tsv(_qc_handoff("tss_handoff", metrics.tss_status, analysis_fields, input_artifact, source_dataset, fragments_path), tables_dir / "tss_handoff.tsv")
+    paths["frip_handoff"] = _write_tsv(_qc_handoff("frip_handoff", metrics.frip_status, analysis_fields, input_artifact, source_dataset, fragments_path), tables_dir / "frip_handoff.tsv")
     paths["marker_peaks"] = _write_tsv(_marker_peaks(data, peak_counts, analysis_fields, input_artifact, source_dataset), tables_dir / "marker_peaks.tsv")
     paths["gene_activity_handoff"] = _write_tsv(_qc_handoff("gene_activity_handoff", "gene annotation and ATAC backend required", analysis_fields, input_artifact, source_dataset, fragments_path), tables_dir / "gene_activity_handoff.tsv")
     paths["motif_enrichment_handoff"] = _write_tsv(_qc_handoff("motif_enrichment_handoff", "motif database and genome sequence required", analysis_fields, input_artifact, source_dataset, fragments_path), tables_dir / "motif_enrichment_handoff.tsv")
@@ -514,36 +543,60 @@ def _base_fields(analysis_fields: dict[str, Any], input_artifact: str, source_da
     }
 
 
-def _cell_qc(data: dict[str, Any], total_counts: np.ndarray, detected_peaks: np.ndarray, analysis_fields: dict[str, Any], input_artifact: str, source_dataset: str) -> pd.DataFrame:
+def _cell_qc(data, total_counts, detected_peaks, analysis_fields, input_artifact, source_dataset, metrics) -> pd.DataFrame:
+    counted = metrics.fragment_status == "computed_from_fragments"
+    frip = metrics.frip
+    tss = metrics.tss
     rows = []
-    for barcode, total, detected in zip(data["barcodes"], total_counts, detected_peaks):
+    for index, (barcode, total, detected) in enumerate(zip(data["barcodes"], total_counts, detected_peaks)):
         row = _base_fields(analysis_fields, input_artifact, source_dataset)
-        row.update(
-            {
-                "cell_id": barcode,
-                "n_fragments": float(total),
-                "peak_region_fragments": float(total),
-                "detected_peaks": int(detected),
-                "tss_enrichment_status": "handoff_fragments_required",
-                "frip_status": "handoff_fragments_required",
-            }
-        )
+        row.update({
+            "cell_id": barcode,
+            "n_fragments": int(metrics.counts[index]) if counted else np.nan,
+            "peak_region_fragments": int(metrics.in_peaks[index]) if metrics.frip_status == "computed_from_fragments" else np.nan,
+            "peak_matrix_counts": float(total),
+            "detected_peaks": int(detected),
+            "fragment_status": metrics.fragment_status,
+            "frip": frip[index],
+            "frip_status": metrics.frip_status if metrics.counts[index] or not counted else "no_cell_fragments",
+            "tss_enrichment": tss[index],
+            "tss_enrichment_status": ("no_cell_flank_insertions" if metrics.tss_status == "computed_from_fragments"
+                                      and np.isnan(tss[index]) else metrics.tss_status),
+            "fragments_sampled": metrics.sampled,
+        })
         rows.append(row)
     return pd.DataFrame(rows)
 
 
-def _fragment_qc(data: dict[str, Any], total_counts: np.ndarray, fragments_path: Path | None, analysis_fields: dict[str, Any], input_artifact: str, source_dataset: str) -> pd.DataFrame:
+def _fragment_qc(data, fragments_path, tss_path, analysis_fields, input_artifact, source_dataset, metrics) -> pd.DataFrame:
     row = _base_fields(analysis_fields, input_artifact, source_dataset)
-    fragments_available = bool(fragments_path and fragments_path.exists())
-    row.update(
-        {
-            "fragments_file": str(fragments_path or ""),
-            "fragment_count": int(total_counts.sum()) if not fragments_available else "not_counted_by_mvp",
-            "barcode_count": int(len(data["barcodes"])),
-            "fragments_available": fragments_available,
-            "fragments_policy": "matrix_level_counts_used; fragments-specific TSS/FRiP not claimed" if not fragments_available else "fragments_present_handoff_ready",
-        }
-    )
+    counted = metrics.fragment_status == "computed_from_fragments"
+    total = int(metrics.counts.sum())
+    in_peaks = int(metrics.in_peaks.sum())
+    frip = in_peaks / total if metrics.frip_status == "computed_from_fragments" else np.nan
+    center, flank = int(metrics.tss_center.sum()), int(metrics.tss_flank.sum())
+    profile = tss_profile_table(metrics)
+    library_tss = profile.loc[profile.distance_bp.between(-50, 50), "normalized_enrichment"].mean()
+    row.update({
+        "fragments_file": str(fragments_path or ""),
+        "fragments_available": bool(fragments_path and fragments_path.is_file()),
+        "fragment_count": total if counted else np.nan,
+        "fragment_read_support": metrics.read_support if counted else np.nan,
+        "barcode_count": len(data["barcodes"]),
+        "matching_barcodes": int(np.count_nonzero(metrics.counts)),
+        "fragment_status": metrics.fragment_status,
+        "fragments_sampled": metrics.sampled,
+        "fragments_policy": "one unique 10x fragment per BED record; limits use the first matching records",
+        "frip": frip, "frip_status": metrics.frip_status,
+        "median_cell_frip": float(np.median(metrics.frip[np.isfinite(metrics.frip)])) if np.isfinite(frip) else np.nan,
+        "nfr_fraction": float(metrics.length_counts[:147].sum() / total) if total else np.nan,
+        "mononucleosome_fraction": float(metrics.length_counts[147:294].sum() / total) if total else np.nan,
+        "dinucleosome_fraction": float(metrics.length_counts[294:441].sum() / total) if total else np.nan,
+        "tss_reference": str(tss_path) if tss_path.is_file() else "",
+        "tss_enrichment": library_tss, "tss_enrichment_status": metrics.tss_status,
+        "tss_center_insertions": center if metrics.tss_status == "computed_from_fragments" else np.nan,
+        "tss_flank_insertions": flank if metrics.tss_status == "computed_from_fragments" else np.nan,
+    })
     return pd.DataFrame([row])
 
 
@@ -614,8 +667,8 @@ def _qc_handoff(artifact: str, required_input: str, analysis_fields: dict[str, A
     row.update(
         {
             "artifact": artifact,
-            "status": "handoff_ready_not_claimed_as_completed",
-            "handoff_tool": "Signac / ArchR / SnapATAC2 / chromVAR",
+            "status": "ready" if required_input == "computed_from_fragments" else "handoff_ready_not_claimed_as_completed",
+            "handoff_tool": "local fragments" if required_input == "computed_from_fragments" else "Signac / ArchR / SnapATAC2 / chromVAR",
             "required_input": required_input,
             "delivery_allowed": analysis_fields.get("delivery_allowed"),
             "fragments_file": str(fragments_path or ""),
@@ -632,15 +685,14 @@ def _parse_peak(peak: str) -> tuple[str, int, int]:
     return "unknown", 0, 0
 
 
-def _write_scatac_figures(*, tables_dir: Path, figures_dir: Path) -> dict[str, str]:
+def _write_scatac_figures(*, tables_dir: Path, figures_dir: Path, metrics) -> dict[str, str]:
     tokens = apply_clinical_journal_style()
     cell_qc = pd.read_csv(tables_dir / "cell_qc.tsv", sep="\t")
-    peaks = pd.read_csv(tables_dir / "peak_matrix_summary.tsv", sep="\t")
     markers = pd.read_csv(tables_dir / "marker_peaks.tsv", sep="\t")
 
     umap_path = figures_dir / "lsi_umap.png"
     plt.figure(figsize=(5.5, 4.5))
-    x = np.log1p(cell_qc["n_fragments"].astype(float))
+    x = np.log1p(cell_qc["peak_matrix_counts"].astype(float))
     y = np.log1p(cell_qc["detected_peaks"].astype(float))
     scatter = plt.scatter(x, y, c=y, cmap="viridis", s=5, alpha=0.5)
     plt.xlabel("log1p fragments in peaks")
@@ -652,7 +704,7 @@ def _write_scatac_figures(*, tables_dir: Path, figures_dir: Path) -> dict[str, s
 
     fragment_path = figures_dir / "fragment_qc.png"
     plt.figure(figsize=(6, 4))
-    sns.histplot(np.log10(cell_qc["n_fragments"].astype(float) + 1), bins=50, color=tokens["primary"])
+    sns.histplot(np.log10(cell_qc["peak_matrix_counts"].astype(float) + 1), bins=50, color=tokens["primary"])
     plt.xlabel("log10 fragments in peaks + 1")
     plt.ylabel("Cells")
     plt.title("Fragment QC")
@@ -669,7 +721,34 @@ def _write_scatac_figures(*, tables_dir: Path, figures_dir: Path) -> dict[str, s
     plt.title("Marker Peak Accessibility")
     plt.tight_layout()
     save_figure(heatmap_path, style=tokens)
-    return {"lsi_umap": str(umap_path), "fragment_qc": str(fragment_path), "peak_accessibility_heatmap": str(heatmap_path)}
+    figures = {"lsi_umap": str(umap_path), "fragment_qc": str(fragment_path), "peak_accessibility_heatmap": str(heatmap_path)}
+    length_table = tables_dir / "fragment_size_distribution.tsv"
+    if metrics.counts.sum():
+        frame = pd.read_table(length_table)
+        frame = frame.loc[~frame["overflow_bin"]]
+        path = figures_dir / "fragment_size_distribution.png"
+        fig, ax = plt.subplots(figsize=(7, 4))
+        ax.plot(frame["fragment_length_bp"], frame["fraction"], color=tokens["primary"])
+        for boundary in (147, 294, 441):
+            ax.axvline(boundary, color="0.5", linestyle=":", linewidth=1)
+        ax.set(xlabel="Fragment length (bp)", ylabel="Fraction of fragments", title="ATAC fragment size distribution")
+        fig.tight_layout()
+        save_figure(path, style=tokens)
+        figures["fragment_size_distribution"] = str(path)
+    profile_table = tables_dir / "tss_enrichment_profile.tsv"
+    if metrics.tss_status == "computed_from_fragments":
+        frame = pd.read_table(profile_table)
+        path = figures_dir / "tss_enrichment_profile.png"
+        fig, ax = plt.subplots(figsize=(7, 4))
+        ax.plot(frame["distance_bp"], frame["normalized_enrichment"].rolling(21, center=True, min_periods=1).mean(),
+                color=tokens["primary"])
+        ax.axvspan(-50, 50, alpha=0.14, color=tokens["primary"])
+        ax.set(xlabel="Distance to TSS (bp, strand oriented)", ylabel="Insertion enrichment vs. flanks",
+               title="TSS enrichment (21 bp running mean)")
+        fig.tight_layout()
+        save_figure(path, style=tokens)
+        figures["tss_enrichment_profile"] = str(path)
+    return figures
 
 
 def _run_dar_peak_matrix_backend(

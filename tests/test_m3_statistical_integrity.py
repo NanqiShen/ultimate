@@ -290,7 +290,8 @@ def test_report_embed_images_uses_base64(tmp_path: Path):
     payload["reproducible_command"] = "ultimate run --config /Users/operator/project.yaml"
     payload["modules"][0]["limitations"] = ["Diagnostic file at /tmp/private-stage/trace.txt"]
     artifacts = payload["modules"][0]["artifacts"]
-    downstream = ("liana_interactions", "communication_network", "pathway_activity", "tf_activity")
+    downstream = ("liana_interactions", "communication_network", "pathway_activity", "tf_activity",
+                  "spatial_autocorrelation", "domain_marker_preview", "marker_peaks", "differential_peaks", "peak_gene_links")
     for key in downstream:
         table = run_dir / f"{key}.tsv"
         table.write_text("term\tscore\nexample\t1\n")
@@ -311,8 +312,15 @@ def test_customer_package_rewrites_image_paths_and_sanitizes(tmp_path: Path):
     run_dir = _synth_run(tmp_path)
     report = run_dir / "reports" / "report.html"
     report.write_text(report.read_text(encoding="utf-8") + "<p>/dshare/xielab/rawdata/TFC/shennq</p>", encoding="utf-8")
+    vector = run_dir / "results/figures/vector.svg"
+    vector.write_text('<svg xmlns="http://www.w3.org/2000/svg"><desc>/dshare/private/figure.png</desc></svg>')
     package = tmp_path / "customer"
     build_customer_package(run_dir=run_dir, output_dir=package)
+    from xml.etree import ElementTree
+
+    exported = package / "figures/vector.svg"
+    assert ElementTree.parse(exported).getroot().tag.endswith("}svg")
+    assert "/dshare/" not in exported.read_text()
     html = (package / "report.html").read_text(encoding="utf-8")
     srcs = re.findall(r'<img[^>]*src="([^"]+)"', html)
     assert srcs, "customer report must render images"

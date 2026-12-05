@@ -126,7 +126,8 @@ def test_multiome_backend_missing_inputs_remains_non_deliverable(tmp_path: Path)
     assert qc_manifest["skip_reasons"]
 
 
-def test_multiome_publication_preset_runs_peak_gene_correlation_outputs(tmp_path: Path) -> None:
+def test_multiome_publication_preset_runs_peak_gene_correlation_outputs(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("ULTIMATE_CACHE_ROOT", str(tmp_path / "empty_cache"))
     rna, atac = _write_multiome_fixture(tmp_path)
     config_path = _write_config(tmp_path, rna=rna, atac=atac, output_name="publication")
     raw = config_path.read_text(encoding="utf-8")
@@ -153,4 +154,5 @@ def test_multiome_publication_preset_runs_peak_gene_correlation_outputs(tmp_path
         assert path.exists() and path.stat().st_size > 0
     links = pd.read_csv(run_dir / "results/tables/multiome/peak_gene_links.tsv", sep="\t")
     assert {"peak_id", "gene_id", "correlation", "method_boundary", "n_shared_barcodes"}.issubset(links.columns)
+    assert set(links["linkage_scope"]) == {"trans_top_features_no_coords"}
     assert "not enhancer-gene experimental proof" in links.loc[0, "method_boundary"]
