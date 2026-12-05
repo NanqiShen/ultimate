@@ -233,3 +233,40 @@ LIANA 默认使用随包提供的 `consensus`（人）或 `mouseconsensus`（鼠
 第 3 阶段优先读取 `cache/public_data/scrna/healthy_pbmc_10x.h5ad`，缓存缺失时生成合成
 计数。第 4 阶段默认使用合成生存表。专项内部演练可提交
 `slurm/xielab_scrna_comm_activity.sbatch --case pbmc|cell_lines|negative`。
+
+### Spatial、scATAC 与 Multiome 离线基准
+
+在 node70 人工提交准备作业。两份 `manifest.json` 记录下载地址、Slurm 作业号、
+维度及 SHA-256。重新下载后可核对清单和原始配套文件。E2E 第 8 阶段使用可用的公开缓存，
+缓存缺失时用合成夹具运行 smoke 并记录 `validation_input=synthetic_fixture`。
+
+```bash
+sbatch slurm/xielab_cache_public_multiomics.sbatch --dataset spatial
+sbatch slurm/xielab_cache_public_multiomics.sbatch --dataset multiome --subset-cells 1200
+sbatch slurm/xielab_multiomics_real.sbatch --case spatial
+sbatch slurm/xielab_multiomics_real.sbatch --case scatac
+sbatch slurm/xielab_multiomics_real.sbatch --case multiome
+sbatch slurm/xielab_multiomics_real.sbatch --case negative
+```
+
+- `cache/public_data/spatial/visium_hne_adata.h5ad` 是 Squidpy 的 10x 成年小鼠脑冠状切片，
+  保留 H&E 图像、空间坐标和区域注释。可显式指定 `modules.spatial.input_h5ad`、
+  `visium_dir` 或配套 `expression_matrix` 与 `coordinates`。Visium 目录可使用 v1
+  无表头或 v2 有表头的 tissue positions。图像缩放从 `scalefactors_json.json` 读取。
+  `publication` 预设对最多 300 个按总表达量排序的已检测基因计算置换 Moran's I。
+  设置 `report.figure_format: svg` 会另存空间域和 Top Moran's I 的 SVG，HTML 可内嵌对应 PNG。
+- `cache/public_data/multiome/` 保存 10x 健康供者 PBMC ARC 2.0 的
+  `filtered_feature_bc_matrix.h5` 和 `atac_fragments.tsv.gz`。专项 scATAC 使用固定随机种子
+  23 选择的 `validation_feature_bc_matrix.h5` 和配对 `validation_fragments.tsv.gz`。
+  `fragment_qc.tsv` 以 10x BED 每项唯一片段为统计单位，单独保留 read support。
+  FRiP 使用片段与 peak 区间重叠。长度分箱以 147、294 和 441 bp 为界。
+  `max_fragment_records` 只保留文件顺序最先匹配的记录，达到截断条件时记录 `fragments_sampled`。
+- `multiome/tss_hg38.tsv` 由 GENCODE v32 的 GRCh38 gene 区间转换为 0-based、链方向感知的
+  TSS。可由模块的 `tss_reference` 指定同坐标体系的本地 TSV。scATAC TSS 分数为
+  ±2,000 bp 剖面中间 ±50 bp 与两边各 100 bp 的每碱基插入均值之比。
+  Multiome 在配对条形码上分别归一化两种模态并取 `log1p`，默认筛选距 TSS ±250 kb 的
+  同染色体 peak 中点，输出 Pearson r、精确双侧 p 值和该次检验集合的 BH FDR。
+  缺少坐标时记录 `trans_top_features_no_coords`，结果用于探索。配对条形码缺失时跳过。
+- `export-repro` 核对 H5AD、10x H5、H5MU、片段文件和 TSS 表的 SHA-256，也分别记录
+  Visium 目录中的矩阵、坐标、缩放因子和组织图像。针对大于默认哈希上限的缓存文件增加
+  `--checksum-max-mb`。输入与先验均使用本地路径。位置统计和同细胞相关性需结合独立实验解释。

@@ -536,6 +536,7 @@ def _spatial_data(n_spots: int = 40, n_features: int = 6) -> dict:
         "matrix": rng.poisson(5, (n_spots, n_features)).astype(float),
         "features": [f"G{i}" for i in range(n_features)],
         "spots": [f"S{i}" for i in range(n_spots)],
+        "domains": np.where(np.arange(n_spots) % 2, "right", "left"),
     }
 
 

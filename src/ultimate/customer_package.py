@@ -171,7 +171,8 @@ def _copy_artifact_tree(source_dir: Path, target_dir: Path, artifact_type: str) 
         target = target_dir / safe_rel
         target.parent.mkdir(parents=True, exist_ok=True)
         if source.suffix.lower() in CUSTOMER_TEXT_SUFFIXES:
-            target.write_text(_sanitize_text(source.read_text(encoding="utf-8", errors="ignore")), encoding="utf-8")
+            text = source.read_text(encoding="utf-8", errors="ignore")
+            target.write_text(_sanitize_text(text, xml_document=source.suffix.lower() == ".svg"), encoding="utf-8")
         else:
             shutil.copy2(source, target)
         rows.append(
@@ -186,7 +187,7 @@ def _copy_artifact_tree(source_dir: Path, target_dir: Path, artifact_type: str) 
     return rows
 
 
-def _sanitize_text(text: str) -> str:
+def _sanitize_text(text: str, *, xml_document: bool = False) -> str:
     sanitized = text
     sanitized = re.sub(r"/shared/[^\s\"'<>]+", "[internal_path_redacted]", sanitized)
     sanitized = re.sub(r"/dshare/[^\s\"'<>]+", "[internal_path_redacted]", sanitized)
@@ -205,7 +206,8 @@ def _sanitize_text(text: str) -> str:
     for token in CUSTOMER_FORBIDDEN_RAW_PATH_HINTS:
         sanitized = re.sub(re.escape(token), "input reference redacted", sanitized, flags=re.IGNORECASE)
     if not any(token in sanitized.lower() for token in ("warning", "警示", "interpretation", "解释边界", "not mechanism", "不是")):
-        sanitized += "\n\nInterpretation warning: computational results require human review.\n"
+        warning = "Interpretation warning: computational results require human review."
+        sanitized += f"\n<!-- {warning} -->\n" if xml_document else f"\n\n{warning}\n"
     return sanitized
 
 

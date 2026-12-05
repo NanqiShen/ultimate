@@ -17,6 +17,7 @@ from typing import Any
 import pandas as pd
 import yaml
 
+from ultimate.multiomics_inputs import INPUTS_BY_MODULE, is_remote_input
 from ultimate.constants import MODULE_ORDER, MODULE_SPECS, PROJECT_TYPES, SUPPORTED_ORGANISMS
 
 
@@ -68,6 +69,8 @@ def normalize_config(config: dict[str, Any], base_dir: Path) -> dict[str, Any]:
         value = resources.get(key)
         if value and not is_remote_prior(value):
             resources[key] = str(resolve_resource(base_dir, value, root=Path(project["server_root"])))
+    if resources.get("tss_reference") and not is_remote_input(resources["tss_reference"]):
+        resources["tss_reference"] = str(resolve_resource(base_dir, resources["tss_reference"], root=Path(project["server_root"])))
     report = normalized.setdefault("report", {})
     report.setdefault("style", "soft_color")
     report.setdefault("layout", "clinical_report")
@@ -118,8 +121,9 @@ def normalize_config(config: dict[str, Any], base_dir: Path) -> dict[str, Any]:
             "gtf",
             "tximport_rds",
             "gene_order",
+            *INPUTS_BY_MODULE.get(module_name, ()),
         ):
-            if module_cfg.get(path_key):
+            if module_cfg.get(path_key) and not (module_name in INPUTS_BY_MODULE and is_remote_input(module_cfg[path_key])):
                 module_cfg[path_key] = str(resolve_path(base_dir, module_cfg[path_key]))
         validation_cfg = module_cfg.get("validation")
         if isinstance(validation_cfg, dict) and validation_cfg.get("run_dir"):
@@ -169,8 +173,9 @@ def normalize_config(config: dict[str, Any], base_dir: Path) -> dict[str, Any]:
                 "genome_dir",
                 "clinical_table",
                 "signature_matrix",
+                *INPUTS_BY_MODULE.get(module_name, ()),
             ):
-                if raw_cfg.get(path_key):
+                if raw_cfg.get(path_key) and not (module_name in INPUTS_BY_MODULE and is_remote_input(raw_cfg[path_key])):
                     raw_cfg[path_key] = str(resolve_path(base_dir, raw_cfg[path_key]))
 
     samples = normalized.get("samples") or {}

@@ -162,8 +162,37 @@
   `213827`（`node62`，`00:06:33`）为 `135 passed, 1 skipped, 0 failed`。
   两个集群测试作业均退出 `0:0`。
 
+## 2026-12-05 方向 3B 离线多组学验收
+
+- 在 node70，作业 `213828`（`00:00:36`）缓存 2,688 spots × 18,078 genes 的成年小鼠脑
+  Visium H&E。作业 `213829`（`00:02:20`）缓存健康供者 PBMC Multiome 的 2,711 个条形码、
+  36,601 个 RNA 特征和 98,319 个 ATAC peaks，及 44,109,954 条原始片段。
+  同作业生成 60,609 行 hg38 TSS 参考和 1,200 个条形码的配套回归子集。
+- Spatial `213848`（`node62`，`00:00:55`）使用真实 Squidpy 图、Moran's I 和邻域富集。
+  `Nrgn`、`Mbp`、`Camk2n1` 的 Moran's I 分别为 0.8754、0.8685、0.8676。
+  报告和客户包各有 6 张内嵌 PNG，另有两份可解析 SVG。
+- scATAC `213831`（`node60`，`00:01:25`）读取 17,259,719 条真实片段。
+  中位细胞 FRiP 0.6984，NFR 48.76%，单核小体 35.09%，全库 TSS 富集 18.56。
+  原报告和客户包各有 5 张内嵌 PNG。
+- Multiome `213832`（`node62`，`00:01:00`）以稀疏矩阵测试 ±250 kb 内的 12,049 对，
+  5,468 对达到 BH FDR < 0.05。首位为 `chr2:88838007-88838912` 和 `IGKC`，
+  Pearson r 0.5064，BH FDR 1.97×10⁻¹⁷²。原报告和客户包各有 4 张内嵌 PNG。
+- 三组正例各通过 61 项内部交付检查，87 个客户包文本文件扫描零内部路径命中。
+  `export-repro` 的输入 SHA-256 与缓存清单一致。
+- 反例 `213833`（`00:00:15`）核验远程 URL 阻断、缺少 fragments 与 TSS 的降级、
+  无坐标的探索相关和无共同条形码的跳过。合成回落 `213843`（`00:01:51`）验证三个
+  模块均可用 smoke 模式出报告，并保持交付门禁关闭。两作业退出 `0:0`。
+- E2E `213849`（`node60`，`00:08:30`，退出 `0:0`）为
+  `ready=22, skipped=0, blocked=0, failed=0`。第 8 阶段三项均使用真实公开缓存。
+  报告位于 `validations/xielab_e2e_20261205T141249Z/xielab_e2e_report.md`。
+
+- 本地全量 pytest 为 `642 passed, 35 skipped, 0 failed`（`00:08:14`）。
+  集群核心全量 `213857`（`node59`，`00:19:03`）为 `654 passed, 30 skipped, 0 failed`。
+  集群单细胞及多组学专项 `213858`（`node60`，`00:06:40`）为
+  `190 passed, 2 skipped, 0 failed`。两个集群测试作业均退出 `0:0`。
+
 ## 下一推进点
 
-- 上一优先级 **CopyKAT / inferCNV 真实执行与 Salmon `tximport` 汇总链路已全部完成集群验收**；当前仍保持 `delivery_allowed=false` 与 explicit opt-in / integer count / production approval gate 纪律。
-- 备选深化方向：scATAC/Multiome fragments-level 验证、CellChat/NicheNet 通讯专项、clinical association/survival 模板。
+- 后续多组学回归沿用公开非患者缓存，交付验收继续通过生产审批与 `delivery-check`。
+- 备选深化方向为 CellChat/NicheNet 通讯专项和 clinical association/survival 模板。
 - 真实或较重计算继续通过 Slurm 提交，不在登录节点运行。

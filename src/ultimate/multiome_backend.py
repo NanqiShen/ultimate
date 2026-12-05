@@ -24,6 +24,8 @@ from ultimate.modules.common import (
     write_module_report_bundle,
     write_tool_coverage_table,
 )
+from ultimate.multiome_linkage import CIS_WINDOW_BP, METHOD, peak_gene_associations
+from ultimate.multiomics_inputs import local_input, remote_input_key, tss_reference_path
 from ultimate.plot_style import apply_clinical_journal_style, save_figure
 
 
@@ -59,10 +61,13 @@ def run_multiome_backend(*, config: dict[str, Any], output_dir: Path, samples: p
         directory.mkdir(parents=True, exist_ok=True)
 
     module_cfg = _module_cfg(config)
-    input_ref = _primary_input_ref(config)
-    missing_inputs = _missing_input_reasons(config)
+    remote = remote_input_key(config, module_name)
+    input_ref = None if remote else _primary_input_ref(config)
+    missing_inputs = [f"remote_url_not_allowed:{remote}"] if remote else _missing_input_reasons(config)
     is_stub = bool(missing_inputs)
     status = "partial:multiome_inputs_missing" if missing_inputs else "complete_multiome_muon_backend"
+    if remote:
+        status = "partial:remote_url_not_allowed"
     public_dataset = bool(module_cfg.get("public_dataset") or module_cfg.get("validation_dataset") or module_cfg.get("validated_backend"))
     try:
         level = classify_analysis_level(
@@ -119,6 +124,8 @@ def run_multiome_backend(*, config: dict[str, Any], output_dir: Path, samples: p
                     analysis_fields=level_fields,
                     input_artifact=str(input_ref or ""),
                     source_dataset=_source_dataset(config),
+                    tss_reference=tss_reference_path(config, module_name),
+                    window=int(module_cfg.get("cis_window_bp", CIS_WINDOW_BP)),
                 )
                 artifacts["tables"].update(peak_gene_artifacts["tables"])
                 artifacts["figures"].update(peak_gene_artifacts["figures"])
@@ -144,7 +151,7 @@ def run_multiome_backend(*, config: dict[str, Any], output_dir: Path, samples: p
     backend_execution_rows.append(
         {
             "backend_id": MULTIOME_BACKEND_ID,
-            "status": "ready" if not status.startswith("partial") else "skipped",
+            "status": "blocked" if remote else "skipped" if status.startswith("partial") else "ready",
             "analysis_level": level_fields.get("analysis_level") or "smoke_backend",
             "delivery_allowed": bool(level_fields.get("delivery_allowed") is True and not status.startswith("partial")),
             "validation_evidence_allowed": bool(level_fields.get("validation_evidence_allowed") is True and not status.startswith("partial")),
@@ -280,8 +287,7 @@ def _missing_input_reasons(config: dict[str, Any]) -> list[str]:
 
 
 def _resolve_path(base: Path, value: Any) -> Path:
-    candidate = Path(str(value))
-    return candidate if candidate.is_absolute() else (base / candidate).resolve()
+    return local_input(base, value)
 
 
 def _load_multiome_data(config: dict[str, Any]) -> dict[str, Any]:
@@ -313,6 +319,7 @@ def _load_10x_multiome_h5(path: Path) -> dict[str, Any]:
         feature_ids = _decode(features["id"][:])
         feature_names = _decode(features["name"][:])
         feature_types = _decode(features[feature_type_key][:])
+        intervals = np.asarray(_decode(features["interval"][:])) if "interval" in features else np.full(len(feature_types), "")
         barcodes = _decode(group["barcodes"][:])
     rna_mask = _feature_type_mask(feature_types, {"gene expression"})
     atac_mask = _feature_type_mask(feature_types, {"peaks", "peak", "atac"})
@@ -322,7 +329,11 @@ def _load_10x_multiome_h5(path: Path) -> dict[str, Any]:
         "barcodes": barcodes,
         "rna": matrix[:, rna_mask].tocsr(),
         "atac": matrix[:, atac_mask].tocsr(),
-        "rna_features": np.asarray(feature_names)[rna_mask].astype(str).tolist(),
+        "rna_features": np.asarray(feature_names)[rna_mask].tolist(),
+        "rna_ids": np.asarray(feature_ids)[rna_mask].tolist(),
+        "rna_intervals": intervals[rna_mask].tolist(),
+        "atac_intervals": intervals[atac_mask].tolist(),
+        "atac_ids": np.asarray(feature_ids)[atac_mask].tolist(),
         "atac_features": np.asarray(feature_names)[atac_mask].astype(str).tolist(),
         "source": str(path),
     }
@@ -338,30 +349,64 @@ def _load_h5mu(path: Path) -> dict[str, Any]:
         raise ValueError("Expected h5mu modalities named rna/gex and atac/peaks.")
     rna = mdata.mod[rna_key]
     atac = mdata.mod[atac_key]
-    shared = [cell for cell in rna.obs_names.astype(str) if cell in set(atac.obs_names.astype(str))]
+    shared = rna.obs_names.intersection(atac.obs_names, sort=False).tolist()
     if not shared:
-        raise ValueError("RNA and ATAC modalities have no shared barcodes.")
+        raise ValueError("no_shared_barcodes")
     return {
         "barcodes": shared,
         "rna": rna[shared].X,
         "atac": atac[shared].X,
         "rna_features": rna.var_names.astype(str).tolist(),
         "atac_features": atac.var_names.astype(str).tolist(),
+        "rna_ids": rna.var["gene_id"].astype(str).tolist() if "gene_id" in rna.var else rna.var_names.astype(str).tolist(),
+        "rna_intervals": _var_intervals(rna.var),
+        "atac_intervals": _var_intervals(atac.var),
+        "rna_tss": _var_tss(rna.var),
+        "rna_barcode_count": rna.n_obs,
+        "atac_barcode_count": atac.n_obs,
         "source": str(path),
     }
+
+
+def _var_intervals(var: pd.DataFrame) -> list[str]:
+    if "interval" in var:
+        return var["interval"].fillna("").astype(str).tolist()
+    return [f"{chrom}:{start}-{end}" if chrom else "" for chrom, start, end in _var_bounds(var)]
+
+
+def _var_bounds(var: pd.DataFrame) -> list[tuple[str, int, int]]:
+    if not {"chrom", "start", "end"}.issubset(var.columns):
+        return [("", 0, 0)] * len(var)
+    starts = pd.to_numeric(var["start"], errors="coerce")
+    ends = pd.to_numeric(var["end"], errors="coerce")
+    return [(str(chrom), int(start), int(end)) if pd.notna(chrom) and
+            pd.notna(start) and pd.notna(end) and np.isfinite(start) and np.isfinite(end) and 0 <= start < end and start % 1 == end % 1 == 0
+            else ("", 0, 0) for chrom, start, end in zip(var["chrom"], starts, ends)]
+
+
+def _var_tss(var: pd.DataFrame) -> list[tuple[str, int] | None]:
+    if {"chrom", "tss"}.issubset(var.columns):
+        return [(str(chrom), int(tss)) if pd.notna(chrom) and pd.notna(tss) and np.isfinite(tss) and tss >= 0 and tss % 1 == 0 else None
+                for chrom, tss in zip(var["chrom"], pd.to_numeric(var["tss"], errors="coerce"))]
+    if "strand" in var:
+        return [(chrom, start if strand == "+" else end - 1) if chrom and strand in ("+", "-") else None
+                for (chrom, start, end), strand in zip(_var_bounds(var), var["strand"].fillna(""))]
+    return [None] * len(var)
 
 
 def _load_csv_matrices(rna_path: Path, atac_path: Path) -> dict[str, Any]:
     rna = _read_feature_matrix(rna_path)
     atac = _read_feature_matrix(atac_path)
-    shared = [cell for cell in rna.columns.astype(str) if cell in set(atac.columns.astype(str))]
+    shared = rna.columns.intersection(atac.columns, sort=False).tolist()
     if not shared:
-        raise ValueError("RNA and ATAC matrices have no shared cell barcodes.")
+        raise ValueError("no_shared_barcodes")
     return {
         "barcodes": shared,
         "rna": rna[shared].to_numpy(dtype=float).T,
         "atac": atac[shared].to_numpy(dtype=float).T,
         "rna_features": rna.index.astype(str).tolist(),
+        "rna_barcode_count": len(rna.columns),
+        "atac_barcode_count": len(atac.columns),
         "atac_features": atac.index.astype(str).tolist(),
         "source": f"{rna_path}|{atac_path}",
     }
@@ -455,10 +500,10 @@ def _barcode_overlap(data: dict[str, Any], analysis_fields: dict[str, Any], inpu
     row = _base_fields(analysis_fields, input_artifact, source_dataset)
     row.update(
         {
-            "rna_barcode_count": len(barcodes),
-            "atac_barcode_count": len(barcodes),
+            "rna_barcode_count": data.get("rna_barcode_count", len(barcodes)),
+            "atac_barcode_count": data.get("atac_barcode_count", len(barcodes)),
             "overlap_count": len(barcodes),
-            "overlap_fraction": 1.0 if barcodes else 0.0,
+            "overlap_fraction": len(barcodes) / max(1, data.get("rna_barcode_count", len(barcodes)), data.get("atac_barcode_count", len(barcodes))),
             "overlap_status": "shared_feature_barcode_matrix" if barcodes else "no_shared_barcodes",
         }
     )
@@ -561,6 +606,8 @@ def _run_peak_gene_correlation_backend(
     analysis_fields: dict[str, Any],
     input_artifact: str,
     source_dataset: str,
+    tss_reference: Path | None = None,
+    window: int = CIS_WINDOW_BP,
 ) -> dict[str, dict[str, str]]:
     backend_id = "multiome.peak_gene.correlation"
     links_path = tables_dir / "peak_gene_links.tsv"
@@ -586,72 +633,73 @@ def _run_peak_gene_correlation_backend(
         reason = f"insufficient_multiome_dimensions:cells={len(data['barcodes'])};rna={len(data['rna_features'])};atac={len(data['atac_features'])}"
         _write_peak_gene_skip(links_path, modality_path, status_path, manifest_path, versions_path, heatmap_path, object_path, backend_id, analysis_fields, reason, warning)
         return artifacts
-    rna = _to_dense(data["rna"])
-    atac = _to_dense(data["atac"])
-    rna_idx = _top_feature_indices(rna, min(30, rna.shape[1]))
-    atac_idx = _top_feature_indices(atac, min(30, atac.shape[1]))
-    rna_sub = np.log1p(rna[:, rna_idx])
-    atac_sub = np.log1p(atac[:, atac_idx])
-    corr = _safe_corr(atac_sub, rna_sub)
-    rows = []
-    for peak_pos, peak_idx in enumerate(atac_idx):
-        for gene_pos, gene_idx in enumerate(rna_idx):
-            value = float(corr[peak_pos, gene_pos])
-            rows.append(
-                {
-                    "backend_id": backend_id,
-                    "peak_id": str(data["atac_features"][int(peak_idx)]),
-                    "gene_id": str(data["rna_features"][int(gene_idx)]),
-                    "correlation": value,
-                    "abs_correlation": abs(value),
-                    "n_shared_barcodes": int(len(data["barcodes"])),
-                    "method": "pearson_correlation_log1p_counts",
-                    "method_boundary": warning,
-                    "analysis_level": analysis_fields.get("analysis_level") or "smoke_backend",
-                }
-            )
-    links = pd.DataFrame(rows).sort_values("abs_correlation", ascending=False)
+    try:
+        links, scope, n_cells = peak_gene_associations(data, reference=tss_reference, window=window)
+    except (ImportError, ValueError, OSError) as exc:
+        reason = "dependency_missing:scipy" if isinstance(exc, ImportError) else f"invalid_linkage_input:{type(exc).__name__}"
+        _write_peak_gene_skip(links_path, modality_path, status_path, manifest_path, versions_path,
+                              heatmap_path, object_path, backend_id, analysis_fields, reason, warning)
+        return artifacts
+    if links.empty:
+        reason = f"no_testable_peak_gene_pairs:{scope}"
+        _write_peak_gene_skip(links_path, modality_path, status_path, manifest_path, versions_path,
+                              heatmap_path, object_path, backend_id, analysis_fields, reason, warning)
+        return artifacts
+    links.insert(0, "backend_id", backend_id)
+    links["n_shared_barcodes"] = n_cells
+    links["cis_window_bp"] = window if scope == "cis_window" else np.nan
+    links["method"] = METHOD
+    links["method_boundary"] = warning
+    links["analysis_level"] = analysis_fields.get("analysis_level") or "smoke_backend"
     links.to_csv(links_path, sep="\t", index=False)
-    pd.DataFrame(
-        [
-            {
-                "backend_id": backend_id,
-                "rna_feature_count": int(rna.shape[1]),
-                "atac_peak_count": int(atac.shape[1]),
-                "shared_barcode_count": int(len(data["barcodes"])),
-                "median_abs_peak_gene_correlation": float(np.median(np.abs(corr))),
-                "method_boundary": warning,
-            }
-        ]
-    ).to_csv(modality_path, sep="\t", index=False)
-    _write_peak_gene_status(status_path, backend_id, "ready", "", analysis_fields, warning, len(data["barcodes"]))
+    pd.DataFrame([{
+        "backend_id": backend_id, "rna_feature_count": data["rna"].shape[1], "atac_peak_count": data["atac"].shape[1],
+        "shared_barcode_count": n_cells, "tested_pairs": len(links), "significant_pairs_fdr_0_05": int((links.fdr < 0.05).sum()),
+        "median_abs_peak_gene_correlation": float(links.abs_correlation.median()), "linkage_scope": scope,
+        "matrix_storage": "sparse" if hasattr(data["rna"], "tocsr") and hasattr(data["atac"], "tocsr") else "dense_input",
+        "method_boundary": warning,
+    }]).to_csv(modality_path, sep="\t", index=False)
+    _write_peak_gene_status(status_path, backend_id, "ready", "", analysis_fields, warning, n_cells)
     _write_peak_gene_versions(versions_path, backend_id)
+    _write_peak_gene_heatmap(links, heatmap_path)
+    if scope == "cis_window":
+        distance_path = figures_dir / "peak_gene_distance_distribution.png"
+        _write_peak_gene_distances(links, distance_path)
+        artifacts["figures"]["peak_gene_distance_distribution"] = str(distance_path)
     _write_peak_gene_manifest(manifest_path, backend_id, "ready", "", analysis_fields, warning, artifacts)
-    object_path.write_text(json.dumps({"backend_id": backend_id, "status": "ready", "top_links": links.head(100).to_dict(orient="records"), "method_boundary": warning}, indent=2, ensure_ascii=False), encoding="utf-8")
-    _write_peak_gene_heatmap(corr, [str(data["atac_features"][int(i)]) for i in atac_idx], [str(data["rna_features"][int(i)]) for i in rna_idx], heatmap_path)
+    object_path.write_text(json.dumps(
+        {"backend_id": backend_id, "status": "ready", "linkage_scope": scope,
+         "top_links": links.head(100).to_dict(orient="records"), "method_boundary": warning},
+        indent=2, ensure_ascii=False), encoding="utf-8")
     return artifacts
 
 
-def _safe_corr(left: np.ndarray, right: np.ndarray) -> np.ndarray:
-    left_z = left - left.mean(axis=0, keepdims=True)
-    right_z = right - right.mean(axis=0, keepdims=True)
-    left_sd = left_z.std(axis=0, ddof=1, keepdims=True)
-    right_sd = right_z.std(axis=0, ddof=1, keepdims=True)
-    left_z = left_z / np.where(left_sd == 0, np.nan, left_sd)
-    right_z = right_z / np.where(right_sd == 0, np.nan, right_sd)
-    corr = np.nan_to_num((left_z.T @ right_z) / max(1, left.shape[0] - 1), nan=0.0, posinf=0.0, neginf=0.0)
-    return np.clip(corr, -1.0, 1.0)
-
-
-def _write_peak_gene_heatmap(corr: np.ndarray, peaks: list[str], genes: list[str], path: Path) -> None:
+def _write_peak_gene_heatmap(links: pd.DataFrame, path: Path) -> None:
     tokens = apply_clinical_journal_style()
-    heat = pd.DataFrame(corr[: min(20, len(peaks)), : min(20, len(genes))], index=peaks[:20], columns=genes[:20])
-    plt.figure(figsize=(8.0, 6.5))
-    sns.heatmap(heat, cmap="vlag", center=0, cbar_kws={"label": "Pearson r"})
+    selected = links[links["fdr"] < 0.05]
+    has_significant = not selected.empty
+    shown = selected.head(20) if has_significant else links.head(20)
+    heat = shown.pivot_table(index="peak_id", columns="gene_symbol", values="correlation")
+    plt.figure(figsize=(9, 7))
+    sns.heatmap(heat, cmap="vlag", center=0, vmin=-1, vmax=1, cbar_kws={"label": "Pearson r"})
     plt.xlabel("RNA genes")
     plt.ylabel("ATAC peaks")
-    plt.title("Peak-gene correlation")
+    plt.title("Top significant peak–gene pairs (BH FDR < 0.05)" if has_significant else "Top tested peak–gene pairs")
     plt.tight_layout()
+    save_figure(path, style=tokens)
+
+
+def _write_peak_gene_distances(links: pd.DataFrame, path: Path) -> None:
+    tokens = apply_clinical_journal_style()
+    fig, ax = plt.subplots(figsize=(7, 4))
+    values = links["distance_to_tss"] / 1000
+    ax.hist(values, bins=50, color="0.75", label="Tested")
+    selected = values[links["fdr"] < 0.05]
+    if not selected.empty:
+        ax.hist(selected, bins=np.histogram_bin_edges(values, bins=50), color=tokens["primary"], label="BH FDR < 0.05")
+    ax.set(xlabel="Peak midpoint minus TSS (kb)", ylabel="Peak–gene pairs", title="cis-window peak–gene distances")
+    ax.legend(frameon=False)
+    fig.tight_layout()
     save_figure(path, style=tokens)
 
 
