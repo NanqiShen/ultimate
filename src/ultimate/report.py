@@ -106,6 +106,10 @@ TOP_TABLE_KEYS = (
     "time_roc_auc", "cutpoint_summary", "subgroup_cox", "survival_status",
     "single_gene_group_comparison", "single_gene_coexpression", "single_gene_coexpression_top",
     "multi_cohort_validation", "multi_cohort_time_roc_auc", "multi_cohort_meta_hr",
+    "method_summary", "proteomics_missingness_diagnostic", "proteomics_imputation_sensitivity",
+    "proteomics_coabundance", "proteomics_design_covariates", "methylation_qc", "methylation_dmr_results",
+    "methylation_region_summary", "methylation_gene_set_enrichment", "wgcna_soft_threshold",
+    "wgcna_trait_encoding", "wgcna_trait_associations", "wgcna_hub_genes", "wgcna_module_enrichment",
 )
 
 

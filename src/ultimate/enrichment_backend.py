@@ -418,7 +418,7 @@ def _plot_dotplot(result: pd.DataFrame, path: Path) -> None:
     frame = result.head(15).copy()
     if frame.empty or "Term" not in frame.columns:
         return
-    score_col = next((c for c in ("NES", "nes", "combined_score") if c in frame.columns), None)
+    score_col = next((c for c in ("NES", "nes", "combined_score", "fold_enrichment") if c in frame.columns), None)
     if score_col is None:
         return
     scores = pd.to_numeric(frame[score_col], errors="coerce").fillna(0.0)

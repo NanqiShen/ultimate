@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from ultimate.nonrna_inputs import MODULES as NONRNA_MODULES
 from ultimate.prognosis_inputs import MODULES as PROGNOSIS_MODULES, remote_prognosis_key
 from ultimate.approval_gate import load_production_approval
 from ultimate.config import dump_yaml, enabled_modules, load_analysis_request, load_config, load_samples, output_dir
@@ -487,9 +488,12 @@ def _summarize_run(module_manifests: list[dict[str, Any]]) -> dict[str, Any]:
     partial_modules = [
         module_name
         for module_name, status in module_status.items()
-        if status.startswith("partial") or status.startswith("missing") or status.startswith("failed")
+        if status.startswith(("partial", "missing", "failed"))
+        or (module_name in NONRNA_MODULES and status in {"blocked", "skipped"})
     ]
     status = "ready" if not partial_modules else "partial"
+    if module_status and all(name in NONRNA_MODULES and state == "blocked" for name, state in module_status.items()):
+        status = "blocked"
     return {
         "status": status,
         "module_count": len(module_manifests),

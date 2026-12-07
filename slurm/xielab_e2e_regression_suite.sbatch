@@ -9,7 +9,7 @@
 #SBATCH --mem=96G
 #SBATCH --time=24:00:00
 
-# XieLab end-to-end regression suite (public data, real engines).
+# XieLab end-to-end regression suite (synthetic benchmark inputs, real engines).
 #
 # Runs entirely under $ULTIMATE_RUNTIME_ROOT/validations/xielab_e2e_<timestamp>/
 # and produces a Chinese acceptance report. This script is NEVER auto-submitted;
@@ -17,19 +17,18 @@
 #
 # Stages:
 #   1. ultimate doctor (core + per-modality diagnostics)
-#   2. bulk RNA-seq : real count matrix -> R DESeq2/edgeR -> local GMT enrichment
+#   2. bulk RNA-seq : synthetic count matrix -> R DESeq2/edgeR -> local GMT enrichment
 #                     -> customer-package -> delivery-check
-#   3. scRNA-seq    : healthy donor PBMC cache or synthetic fallback -> full-gene retention -> CellTypist
+#   3. scRNA-seq    : synthetic full-gene count matrix -> CellTypist
 #                     -> multi-sample/paired edgeR pseudobulk DE -> batch correction smoke
-#   4. proteomics / clinical survival : real limma + real KM/Cox + report.html render check
+#   4. non-RNA bulk and prognosis: limma, DMR, WGCNA, delivery and KM/Cox
 #   5. refresh validation-index and audit-production
 #   6. Salmon quant -> tximport -> DESeq2_tximport -> fgsea
 #   7. CopyKAT + inferCNV -> heatmap and fractional-count rejection
 #   8. Visium H&E, ATAC fragments QC, and paired Multiome cis linkage
 #   9. Synthetic clinical prognosis, single-gene reporting and independent cohort validation
 #
-# Raw FASTQ/data under /dshare/xielab/rawdata is strictly read-only; nothing here
-# ever writes there, and no proxy or network download is configured.
+# Validation only reads generated assay matrices and local reference resources.
 
 set -euo pipefail
 
@@ -98,18 +97,12 @@ done
 echo "[xielab_e2e] stage 2: bulk RNA-seq (DESeq2/edgeR + local GMT + customer delivery)"
 BULK_DIR="$WORK/bulk_rnaseq"
 mkdir -p "$BULK_DIR/config"
-# Real public count matrix: prefer an operator-provided GEO airway/SEQC matrix.
-PUBLIC_BULK="${ULTIMATE_E2E_BULK_MATRIX:-$REFERENCE_ROOT/public_data/rnaseq_airway/counts.tsv}"
-BULK_SHEET="${ULTIMATE_E2E_BULK_SAMPLESHEET:-$WORK/bulk_rnaseq/samplesheet.tsv}"
-if [[ ! -f "$BULK_SHEET" && -f "$(dirname -- "$PUBLIC_BULK")/samplesheet.tsv" ]]; then
-  BULK_SHEET="$(dirname -- "$PUBLIC_BULK")/samplesheet.tsv"
-fi
-DEFAULT_GMT="$REFERENCE_ROOT/msigdb/h.all.v7.5.1.symbols.gmt"
-if [[ ! -f "$DEFAULT_GMT" && -f "$REFERENCE_ROOT/public_data/msigdb/h.all.v7.5.1.symbols.gmt" ]]; then
-  DEFAULT_GMT="$REFERENCE_ROOT/public_data/msigdb/h.all.v7.5.1.symbols.gmt"
-fi
-GMT_PATH="${ULTIMATE_E2E_GMT:-$DEFAULT_GMT}"
-if [[ -f "$PUBLIC_BULK" ]]; then
+FIXTURE="$WORK/nonrna_fixture"
+"$PY" "$PROJECT_ROOT/scripts/prepare_xielab_nonrna_bulk_fixture.py" "$FIXTURE" > "$LOGS/02_fixture.json"
+BULK_MATRIX="$FIXTURE/counts.tsv"
+BULK_SHEET="$FIXTURE/samples.tsv"
+GMT_PATH="$FIXTURE/rnaseq.gmt"
+if [[ -f "$BULK_MATRIX" ]]; then
   cat > "$BULK_DIR/config/project.yaml" <<YAML
 project:
   name: xielab_e2e_bulk
@@ -117,6 +110,7 @@ project:
   output_dir: $BULK_DIR/runs/bulk
   run_mode: interactive
   is_demo: false
+  dataset_type: synthetic_benchmark
 samples:
   samplesheet: $BULK_SHEET
 design:
@@ -130,7 +124,7 @@ modules:
     enabled: true
     preset: publication
     analysis_level: validated_backend
-    input_matrix: $PUBLIC_BULK
+    input_matrix: $BULK_MATRIX
     samplesheet: $BULK_SHEET
     backends: {de: deseq2_edger}
 YAML
@@ -176,24 +170,21 @@ PY
     fi
   fi
 else
-  record "02_bulk_rnaseq" "skipped" "$LOGS/02_bulk.log" "public_bulk_matrix_not_found:$PUBLIC_BULK"
+  record "02_bulk_rnaseq" "skipped" "$LOGS/02_bulk.log" "synthetic_bulk_matrix_not_found:$BULK_MATRIX"
 fi
 
 # ---------------------------------------------------------------- stage 3
 echo "[xielab_e2e] stage 3: scRNA-seq (CellTypist + Harmony + LIANA + activity + paired edgeR)"
 SCRNA_DIR="$WORK/scrna"
 mkdir -p "$SCRNA_DIR"
-SCRNA_INPUT="${ULTIMATE_E2E_SCRNA_INPUT:-$REFERENCE_ROOT/public_data/scrna/healthy_pbmc_10x.h5ad}"
-if [[ -z "${ULTIMATE_E2E_SCRNA_INPUT:-}" && ! -s "$SCRNA_INPUT" && -x "$SCRN_ENV/bin/python" ]]; then
-  SCRNA_INPUT="$SCRNA_DIR/synthetic_integer.h5ad"
-  "$SCRN_ENV/bin/python" - "$PROJECT_ROOT/scripts" "$SCRNA_DIR" "$ENV_ROOT/ultimate-scrna-r/bin/Rscript" <<'PYGEN' > "$LOGS/03_fixture.log" 2>&1 || true
+SCRNA_INPUT="$SCRNA_DIR/synthetic_integer.h5ad"
+"$SCRN_ENV/bin/python" - "$PROJECT_ROOT/scripts" "$SCRNA_DIR" "$ENV_ROOT/ultimate-scrna-r/bin/Rscript" <<'PYGEN' > "$LOGS/03_fixture.log" 2>&1
 import sys
 from pathlib import Path
 sys.path.insert(0, sys.argv[1])
 from xielab_order_rehearsal import tumor_fixture
 tumor_fixture(Path(sys.argv[2]), Path(sys.argv[3]))
 PYGEN
-fi
 CT_MODEL="${ULTIMATE_E2E_CELLTYPIST_MODEL:-$REFERENCE_ROOT/public_data/scrna/Immune_All_Low.pkl}"
 if [[ -f "$SCRNA_INPUT" && -f "$CT_MODEL" && -x "$SCRN_ENV/bin/python" ]]; then
   if "$SCRN_ENV/bin/python" - "$SCRNA_INPUT" "$SCRNA_DIR/run" "$THREADS" "$CT_MODEL" "$PROJECT_ROOT/scripts" <<'PY' > "$LOGS/03_scrna.log" 2>&1
@@ -215,9 +206,9 @@ with apply_thread_budget(thread_budget({}, th)):
         output_dir=out,
         max_cells=2300,
         random_seed=7,
-        analysis_level="smoke_backend" if inp.name == "synthetic_integer.h5ad" else "validated_backend",
-        public_dataset=inp.name != "synthetic_integer.h5ad",
-        dataset_label=inp.stem,
+        analysis_level="smoke_backend",
+        public_dataset=False,
+        dataset_label="synthetic_benchmark",
         celltypist_model=ct_model,
         config={"modules": {"scrna": {"batch_correction": "harmony"}}},
     )
@@ -248,14 +239,18 @@ else
 fi
 
 # ---------------------------------------------------------------- stage 4
-echo "[xielab_e2e] stage 4: proteomics limma + clinical survival + report render"
-PROT_DIR="$WORK/proteomics"
-mkdir -p "$PROT_DIR/config"
-PROT_MATRIX="${ULTIMATE_E2E_PROTEOMICS_MATRIX:-$REFERENCE_ROOT/public_data/proteomics/counts.tsv}"
-PROT_SHEET="${ULTIMATE_E2E_PROTEOMICS_SAMPLESHEET:-$PROT_DIR/samplesheet.tsv}"
-if [[ ! -f "$PROT_SHEET" && -f "$(dirname -- "$PROT_MATRIX")/samplesheet.tsv" ]]; then
-  PROT_SHEET="$(dirname -- "$PROT_MATRIX")/samplesheet.tsv"
-fi
+echo "[xielab_e2e] stage 4: known-truth non-RNA bulk and synthetic survival"
+for modality in proteomics methylation wgcna; do
+  stage="04_${modality}"
+  if [[ "$modality" == proteomics ]]; then
+    stage="04_proteomics_limma"
+  fi
+  if "$PY" "$PROJECT_ROOT/scripts/xielab_nonrna_bulk.py" "$WORK/$stage"       --case "$modality" > "$LOGS/$stage.log" 2>&1; then
+    record "$stage" ready "$LOGS/$stage.log" synthetic_benchmark
+  else
+    record "$stage" failed "$LOGS/$stage.log" "model, delivery or reproducibility verification failed"
+  fi
+done
 # Stage 4 is also restricted to generated non-patient follow-up.
 CLIN_TABLE="$WORK/synthetic_survival.tsv"
 "$PY" - "$CLIN_TABLE" <<'PYGEN'
@@ -270,54 +265,6 @@ with open(sys.argv[1], "w", newline="") as stream:
     for i in range(80):
         writer.writerow([f"synthetic_{i:03}", rng.randrange(1, 1000), int(rng.random() < 0.7)])
 PYGEN
-if [[ -n "$PROT_MATRIX" && -f "$PROT_MATRIX" && -f "$PROT_SHEET" ]]; then
-  cat > "$PROT_DIR/config/project.yaml" <<YAML
-project:
-  name: xielab_e2e_proteomics
-  organism: human
-  output_dir: $PROT_DIR/runs/proteomics
-  run_mode: interactive
-  is_demo: false
-samples:
-  samplesheet: $PROT_SHEET
-design:
-  condition_column: condition
-  control: control
-  case: treated
-modules:
-  proteomics:
-    enabled: true
-    preset: publication
-    analysis_level: validated_backend
-    input_matrix: $PROT_MATRIX
-    samplesheet: $PROT_SHEET
-YAML
-  if "$ULTIMATE_BIN" run --config "$PROT_DIR/config/project.yaml" --threads "$THREADS" > "$LOGS/04_proteomics.log" 2>&1; then
-    if "$PY" - "$PROT_DIR/runs/proteomics/results/tables/proteomics/limma_de_results.tsv" <<'PY' >> "$LOGS/04_proteomics.log" 2>&1
-import sys
-from pathlib import Path
-import pandas as pd
-
-limma_tsv = Path(sys.argv[1])
-if not limma_tsv.is_file():
-    raise SystemExit("missing limma_de_results.tsv")
-df = pd.read_csv(limma_tsv, sep="\t")
-methods = set(df.get("method", pd.Series(dtype=str)).astype(str))
-print("proteomics methods:", sorted(methods))
-if "limma::lmFit+eBayes (R)" not in methods:
-    raise SystemExit(f"expected R limma backend, got {sorted(methods)}")
-PY
-    then
-      record "04_proteomics_limma" "ready" "$LOGS/04_proteomics.log" ""
-    else
-      record "04_proteomics_limma" "failed" "$LOGS/04_proteomics.log" "proteomics_limma_not_r_engine"
-    fi
-  else
-    record "04_proteomics_limma" "failed" "$LOGS/04_proteomics.log" "run non-zero"
-  fi
-else
-  record "04_proteomics_limma" "skipped" "$LOGS/04_proteomics.log" "proteomics_matrix_or_samplesheet_not_provided"
-fi
 if [[ -n "$CLIN_TABLE" && -f "$CLIN_TABLE" ]]; then
   SURV_DIR="$WORK/survival"
   mkdir -p "$SURV_DIR"
@@ -339,7 +286,7 @@ else
   record "04_survival" "skipped" "$LOGS/04_survival.log" "clinical_table_not_provided"
 fi
 # Report readability gate: every run must render <img> grids when figures exist.
-for candidate in "$BULK_DIR/runs/bulk/reports/report.html" "$PROT_DIR/runs/proteomics/reports/report.html"; do
+for candidate in "$BULK_DIR/runs/bulk/reports/report.html" "$WORK/04_proteomics_limma/jobs/proteomics/runs/proteomics/reports/report.html"; do
   if [[ -f "$candidate" ]]; then
     if grep -q "<img" "$candidate"; then
       record "04_report_render" "ready" "$candidate" ""
@@ -381,7 +328,7 @@ done
 for module in spatial scatac multiome; do
   stage="08_$module"
   if "$SCRN_ENV/bin/python" "$PROJECT_ROOT/scripts/xielab_multiomics_real.py" "$WORK/$stage" \
-      --case "$module" --allow-fixture > "$LOGS/$stage.log" 2>&1; then
+      --case "$module" --fixture-only > "$LOGS/$stage.log" 2>&1; then
     input_mode=$(awk -F= '/^validation_input=/ {print $2; exit}' "$LOGS/$stage.log")
     record "$stage" ready "$LOGS/$stage.log" "$input_mode"
   else

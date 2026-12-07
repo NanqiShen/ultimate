@@ -197,6 +197,13 @@
       {% endfor %}
     </ul>
     {% set visual = (module_visuals or {}).get(module.module, {}) %}
+    {% if module.module == "proteomics" %}
+      <p>低丰度蛋白更常缺测时，结果提示左删失 MNAR 的可能。单凭相关诊断无法区分 MNAR 与 MAR。使用填补时，请对照保留缺测的模型，并关注仅在填补后显著的高缺失蛋白。共丰度边表示相关性，无法证明物理蛋白互作。</p>
+    {% elif module.module == "methylation" %}
+      <p>DMR 的 Stouffer 检验按相邻探针合并。空间自相关可能使名义 P 值偏小，请结合平均 beta 差值和方向一致比例解读。基因长度和探针数会影响通路富集，建议采用 gometh 等方法校正后复核。</p>
+    {% elif module.module == "wgcna" %}
+      <p>软阈值诊断展示无标度拟合和平均连接度。模块与性状的 Pearson 相关使用有效配对样本，并按全部模块–性状组合进行 BH 校正。相关性无法证明因果关系。</p>
+    {% endif %}
     {% set prognosis = visual.get("prognosis", {}) %}
     {% if prognosis %}
       <h3>预后分析</h3>

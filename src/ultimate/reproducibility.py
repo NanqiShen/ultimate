@@ -17,6 +17,7 @@ from typing import Any
 
 import yaml
 
+from ultimate.nonrna_inputs import MODULES as NONRNA_MODULES
 from ultimate.prognosis_inputs import iter_cohort_paths, is_remote as is_remote_prognosis
 from ultimate.paths import environment_root
 from ultimate.multiomics_inputs import INPUTS_BY_MODULE, is_remote_input, public_visium_path, remote_input_key, tss_reference_path
@@ -48,6 +49,7 @@ INPUT_PATH_KEYS = (
     "peak_matrix",
     "matrix_path",
     "idat_dir",
+    "probe_annotation",
     "visium_dir",
 )
 
@@ -290,6 +292,11 @@ def _collect_input_paths(config: dict[str, Any]) -> list[tuple[str, Any]]:
         if not isinstance(module_cfg, dict):
             continue
         keys = dict.fromkeys((*INPUT_PATH_KEYS, *INPUTS_BY_MODULE.get(module_name, ())))
+        if module_name in NONRNA_MODULES:
+            keys.update(dict.fromkeys(("gmt", "gmt_path")))
+            enrichment = (module_cfg.get("enrichment") or {}).get("gmt_path")
+            if enrichment:
+                rows.append((f"modules.{module_name}.enrichment.gmt_path", enrichment))
         for key in keys:
             if module_cfg.get(key):
                 value = module_cfg[key]

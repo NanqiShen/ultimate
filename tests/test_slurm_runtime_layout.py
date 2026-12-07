@@ -188,9 +188,11 @@ def test_setup_runtime_envs_initializes_manifests_and_installs_core():
     assert "wheel" in envs_core
 
 
-def test_e2e_suite_resolves_runtime_cache_samplesheets_and_scrna_env():
+def test_e2e_suite_resolves_runtime_cache_and_uses_generated_benchmark_matrices():
     text = (REPO_ROOT / "slurm" / "xielab_e2e_regression_suite.sbatch").read_text(encoding="utf-8")
     assert 'REFERENCE_ROOT="${ULTIMATE_REFERENCE_ROOT:-$RUNTIME_ROOT/cache}"' in text
-    assert 'ULTIMATE_E2E_BULK_SAMPLESHEET' in text
-    assert 'ULTIMATE_E2E_PROTEOMICS_SAMPLESHEET' in text
+    assert 'prepare_xielab_nonrna_bulk_fixture.py' in text
+    assert 'xielab_nonrna_bulk.py' in text
+    assert 'synthetic_integer.h5ad' in text
+    assert '--fixture-only' in text
     assert '"$SCRN_ENV/bin/python"' in text

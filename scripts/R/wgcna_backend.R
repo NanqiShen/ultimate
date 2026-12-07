@@ -19,78 +19,43 @@ parse_args <- function(argv) {
 }
 
 args <- parse_args(commandArgs(trailingOnly = TRUE))
-MIN_SAMPLES <- 15
-if (!requireNamespace("WGCNA", quietly = TRUE)) {
-  cat('{"status":"skipped","reason":"dependency_missing:WGCNA"}\n'); quit(status = 0)
+suppressPackageStartupMessages(library(WGCNA))
+finish <- function(status, reason = "", ...) {
+  cat(jsonlite::toJSON(list(status = status, reason = reason, ...), auto_unbox = TRUE), "\n")
 }
+matrix <- as.matrix(read.delim(args[["matrix"]], row.names = 1, check.names = FALSE))
+datExpr <- t(matrix)
+min_size <- as.integer(args[["min-module-size"]])
+if (nrow(datExpr) < 15L || ncol(datExpr) < min_size) {
+  finish("skipped", "insufficient_samples_or_variable_features"); quit(status = 0)
+}
+good <- WGCNA::goodSamplesGenes(datExpr, verbose = 0)
+datExpr <- datExpr[good$goodSamples, good$goodGenes, drop = FALSE]
+if (nrow(datExpr) < 15L || ncol(datExpr) < min_size) {
+  finish("skipped", "insufficient_samples_or_variable_features_after_qc"); quit(status = 0)
+}
+fit <- WGCNA::pickSoftThreshold(datExpr, powerVector = 1:20, networkType = "signed", verbose = 0)
+power <- fit$powerEstimate
+selection <- "first_power_reaching_R2_0.85"
+if (is.null(power) || is.na(power)) {
+  power <- 6L
+  selection <- "fallback_power_6_no_candidate_reached_R2_0.85"
+}
+diag <- fit$fitIndices
+names(diag) <- c("power", "scale_free_r2", "slope", "truncated_r2", "mean_connectivity",
+                 "median_connectivity", "max_connectivity")
+diag$selected <- diag$power == power
+diag$selection <- selection
+write.table(diag, args[["soft-threshold"]], sep = "\t", quote = FALSE, row.names = FALSE)
 
-matrix_path <- args[["matrix"]]
-samples_path <- args[["samples"]]
-modules_path <- args[["modules"]]
-trait_path <- args[["trait"]]
-object_path <- args[["object"]]
-trait_column <- if (is.null(args[["trait-column"]])) "" else args[["trait-column"]]
-
-for (path in c(matrix_path, samples_path)) {
-  if (is.null(path) || !file.exists(path)) {
-    cat(sprintf('{"status":"skipped","reason":"missing_input:%s"}\n', path)); quit(status = 0)
-  }
-}
-dat <- as.matrix(read.delim(matrix_path, row.names = 1, check.names = FALSE))
-samples <- read.delim(samples_path, stringsAsFactors = FALSE)
-samples$sample_id <- as.character(samples$sample_id)
-keep <- colnames(dat) %in% samples$sample_id
-dat <- dat[, keep, drop = FALSE]
-if (ncol(dat) < MIN_SAMPLES) {
-  cat(sprintf('{"status":"skipped","reason":"insufficient_samples_for_wgcna:<%d","n_samples":%d}\n', MIN_SAMPLES, ncol(dat)))
-  quit(status = 0)
-}
-
-library(WGCNA)
-enableWGCNAThreads()
-datExpr <- t(dat)
-datExpr <- datExpr[, apply(datExpr, 2, function(x) sum(x != 0) > 0.1 * nrow(datExpr)), drop = FALSE]
-if (ncol(datExpr) < 2) {
-  cat('{"status":"skipped","reason":"too_few_variable_features"}\n'); quit(status = 0)
-}
-sft <- pickSoftThreshold(datExpr, powerVector = c(1:20), verbose = FALSE)
-softPower <- sft$powerEstimate
-if (is.null(softPower) || is.na(softPower)) softPower <- 6
-net <- blockwiseModules(datExpr, power = softPower, TOMType = "unsigned",
-                        minModuleSize = 30, reassignThreshold = 0, mergeCutHeight = 0.25,
-                        numericLabels = TRUE, pamRespectsDendro = FALSE, verbose = FALSE)
-moduleColors <- labels2colors(net$colors)
-modules <- data.frame(feature_id = colnames(datExpr), module = moduleColors)
-utils::write.table(modules, modules_path, sep = "\t", quote = FALSE, row.names = FALSE)
-
-# Module-trait correlations when a numeric trait column is supplied.
-trait_rows <- list()
-if (nzchar(trait_column) && trait_column %in% colnames(samples)) {
-  trait <- suppressWarnings(as.numeric(samples[[trait_column]][match(rownames(datExpr), samples$sample_id)]))
-  if (!all(is.na(trait))) {
-    for (mod in unique(moduleColors)) {
-      if (mod == "grey") next
-      eigengene <- as.numeric(moduleEigengenes(datExpr, moduleColors)$eigengenes[[paste0("ME", mod)]])
-      ct <- cor.test(eigengene, trait, use = "complete.obs")
-      hub <- names(sort(abs(cor(datExpr[, moduleColors == mod], eigengene, use = "complete.obs")), decreasing = TRUE))[1]
-      trait_rows[[length(trait_rows) + 1]] <- data.frame(
-        module = mod, n_features = sum(moduleColors == mod),
-        trait_correlation = unname(ct$estimate), trait_pvalue = ct$p.value,
-        hub_gene = hub
-      )
-    }
-  }
-}
-if (length(trait_rows) == 0) {
-  for (mod in unique(moduleColors)) {
-    trait_rows[[length(trait_rows) + 1]] <- data.frame(
-      module = mod, n_features = sum(moduleColors == mod),
-      trait_correlation = NA_real_, trait_pvalue = NA_real_, hub_gene = NA_character_
-    )
-  }
-}
-trait_df <- do.call(rbind, trait_rows)
-utils::write.table(trait_df, trait_path, sep = "\t", quote = FALSE, row.names = FALSE)
-saveRDS(list(modules = modules, net = net, softPower = softPower, datExpr = datExpr), object_path)
-cat(sprintf('{"status":"ready","engine":"R_WGCNA","softPower":%d,"n_features":%d,"n_samples":%d}\n',
-            softPower, ncol(datExpr), nrow(datExpr)))
+net <- WGCNA::blockwiseModules(datExpr, power = power, networkType = "signed", TOMType = "signed",
+                              minModuleSize = min_size, reassignThreshold = 0, mergeCutHeight = 0.25,
+                              randomSeed = 7L, numericLabels = TRUE, pamRespectsDendro = FALSE, verbose = 0)
+modules <- data.frame(feature_id = colnames(datExpr), module = WGCNA::labels2colors(net$colors))
+write.table(modules, args[["modules"]], sep = "\t", quote = FALSE, row.names = FALSE)
+me <- WGCNA::moduleEigengenes(datExpr, modules$module, excludeGrey = TRUE)$eigengenes
+colnames(me) <- sub("^ME", "", colnames(me))
+write.table(data.frame(sample_id = rownames(datExpr), me, check.names = FALSE),
+            args[["eigengenes"]], sep = "\t", quote = FALSE, row.names = FALSE)
+saveRDS(list(modules = modules, net = net, softPower = power, datExpr = datExpr), args[["object"]])
+finish("ready", softPower = power, n_features = ncol(datExpr), n_samples = nrow(datExpr))

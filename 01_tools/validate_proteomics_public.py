@@ -168,7 +168,7 @@ def _prepare_lfq_inputs(
     selected_columns = [f"LFQ intensity {sample}" for sample in sample_order]
 
     feature_ids = _feature_ids(protein_df)
-    matrix = protein_df.loc[:, selected_columns].apply(pd.to_numeric, errors="coerce").fillna(0.0)
+    matrix = protein_df.loc[:, selected_columns].apply(pd.to_numeric, errors="coerce")
     matrix.columns = sample_order
     matrix.insert(0, "feature_id", feature_ids)
     matrix = matrix.groupby("feature_id", as_index=False).max(numeric_only=True)
@@ -295,7 +295,6 @@ def _write_project_config(*, output_dir: Path, prepared: dict[str, Any]) -> Path
             "condition_column": "condition",
             "control": prepared["control"],
             "case": prepared["case"],
-            "batch_column": "batch",
             "comparisons": [f"{prepared['case']}_vs_{prepared['control']}"],
         },
         "resources": {"human": {"orgdb": "org.Hs.eg.db"}},
@@ -304,6 +303,7 @@ def _write_project_config(*, output_dir: Path, prepared: dict[str, Any]) -> Path
                 "enabled": True,
                 "preset": "publication",
                 "analysis_level": "validated_backend",
+                "input_scale": "intensity",
                 "is_demo": False,
                 "input_matrix": str(prepared["abundance_matrix"]),
                 "samplesheet": str(prepared["samplesheet"]),

@@ -1074,7 +1074,10 @@ def _plot_mvp_figure(module_name: str, filename: str, path: Path, *, matrix: pd.
     values = _plot_matrix_values(matrix)
     plt.figure(figsize=(6, 4))
     lower = filename.lower()
-    if "heatmap" in lower or "map" in lower or "correlation" in lower:
+    if matrix is not None and (matrix.empty or not np.isfinite(values).any()):
+        plt.text(0.5, 0.5, "No observed values in the display subset", ha="center", va="center")
+        plt.axis("off")
+    elif "heatmap" in lower or "map" in lower or "correlation" in lower:
         sns.heatmap(values, cmap=continuous_cmap(tokens), cbar_kws={"label": "MVP value"})
     elif "umap" in lower or "pca" in lower or "embedding" in lower:
         coords = _coords_from_values(values)
@@ -1103,9 +1106,12 @@ def _plot_matrix_values(matrix: pd.DataFrame | None) -> np.ndarray:
 
 def _coords_from_values(values: np.ndarray) -> np.ndarray:
     rows = values.T
+    rows = rows[:, np.isfinite(rows).any(axis=0)]
+    if rows.shape[0] < 2 or not rows.shape[1]:
+        return np.zeros((rows.shape[0], 2))
+    rows = np.where(np.isfinite(rows), rows, np.nan)
+    rows = np.where(np.isnan(rows), np.nanmedian(rows, axis=0), rows)
     rows = rows - rows.mean(axis=0, keepdims=True)
-    if rows.shape[0] < 2:
-        return np.c_[np.arange(rows.shape[0]), np.zeros(rows.shape[0])]
     _, _, vt = np.linalg.svd(rows, full_matrices=False)
     if vt.shape[0] < 2:
         return np.c_[rows @ vt[0], np.zeros(rows.shape[0])]

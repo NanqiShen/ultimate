@@ -34,6 +34,10 @@ from ultimate.modules.common import (
     write_mvp_tables,
     write_tool_coverage_table,
 )
+from ultimate import methylation_backend as methylation, proteomics_backend as proteomics
+from ultimate.nonrna_inputs import MODULES as NONRNA_MODULES, remote_nonrna_key
+from ultimate.nonrna_statistics import fdr as observed_fdr, write_table
+from ultimate.wgcna_backend import run_wgcna
 from ultimate.plot_style import apply_clinical_journal_style, continuous_cmap, save_figure
 from ultimate.rnaseq_de_backend import run_rnaseq_de_backend, rnaseq_de_backend_requested
 from ultimate.clinical_prognosis import feature_associations, run_clinical_prognosis
@@ -94,6 +98,8 @@ def run_bulk_module(
 
     module_cfg = (config.get("modules") or {}).get(module_name) or {}
     working_cfg = dict(module_cfg)
+    if remote := remote_nonrna_key(config, module_name):
+        return _blocked_bulk_manifest(module_name, f"remote_url_not_allowed:{remote}", tables_dir, reports_dir)
     if module_name in PROGNOSIS_MODULES:
         remote = remote_prognosis_key(config, module_name)
         if remote:
@@ -154,9 +160,28 @@ def run_bulk_module(
         is_stub=inputs.source == "demo_generated_matrix",
     )
     level_fields = level.to_manifest_fields()
-    matrix = _normalize_matrix(module_name, inputs.matrix)
-    stats = _differential_stats(matrix, samples, design)
     artifacts = {"tables": {}, "figures": {}, "objects": {}}
+    warnings = list(inputs.warnings)
+    method_details = {}
+    if module_name in NONRNA_MODULES and (inputs.matrix.index.has_duplicates or inputs.matrix.columns.has_duplicates):
+        return _blocked_bulk_manifest(module_name, "duplicate_feature_or_sample_id", tables_dir, reports_dir)
+    if module_name == "proteomics":
+        raw, logged, matrix, method_details = proteomics.prepare_abundance(inputs.matrix, working_cfg)
+        group = _validated_two_group_columns(matrix, samples, design, min_per_group=2)
+        qc_tables, qc_figures = proteomics.write_abundance_qc(raw, logged, matrix, group, method_details, tables_dir, figures_dir)
+        artifacts["tables"].update(qc_tables)
+        artifacts["figures"].update(qc_figures)
+    elif module_name == "methylation":
+        matrix, qc_tables, qc_figures, reason = methylation.prepare_beta(
+            inputs.matrix, samples, str(design.get("condition_column", "condition")), working_cfg, tables_dir, figures_dir,
+        )
+        if reason:
+            return _blocked_bulk_manifest(module_name, reason, tables_dir, reports_dir, qc_tables)
+        artifacts["tables"].update(qc_tables)
+        artifacts["figures"].update(qc_figures)
+    else:
+        matrix = _normalize_matrix(module_name, inputs.matrix)
+    stats = _differential_stats(matrix, samples, design, observed_only=module_name in NONRNA_MODULES)
     if "counts_gene" in pre_tximport_artifacts:
         artifacts["tables"]["counts_gene"] = pre_tximport_artifacts["counts_gene"]
     if "tximport_manifest" in pre_tximport_artifacts:
@@ -167,7 +192,8 @@ def run_bulk_module(
     active_backend_ids = {str(row.get("backend_id")) for row in backend_plan_base.get("active_backends", []) if isinstance(row, dict)}
 
     artifacts["tables"].update(_write_common_tables(module_name, matrix, stats, samples, inputs, tables_dir))
-    artifacts["tables"].update(_write_module_tables(module_name, matrix, stats, samples, inputs, tables_dir, working_cfg))
+    if module_name == "rnaseq":
+        artifacts["tables"].update(_rnaseq_tables(matrix, stats, tables_dir))
     artifacts["figures"].update(_write_common_figures(module_name, matrix, stats, samples, figures_dir, design))
     artifacts["figures"].update(_write_module_figures(module_name, matrix, stats, samples, inputs, figures_dir, working_cfg, inputs.clinical))
     prognosis = {}
@@ -184,6 +210,7 @@ def run_bulk_module(
     rnaseq_de_result: dict[str, Any] | None = None
     proteomics_limma_result: dict[str, Any] | None = None
     methylation_dmp_result: dict[str, Any] | None = None
+    wgcna_result: dict[str, Any] | None = None
     if module_name == "rnaseq" and rnaseq_de_backend_requested(working_cfg):
         backend_samplesheet = _write_backend_samplesheet(samples, tables_dir)
         rnaseq_de_result = run_rnaseq_de_backend(
@@ -216,7 +243,8 @@ def run_bulk_module(
         if "tximport_rds" in de_artifacts:
             artifacts["objects"]["tximport_rds"] = str(de_artifacts["tximport_rds"])
     if module_name == "proteomics" and "proteomics.de.limma_optional" in active_backend_ids:
-        proteomics_limma_result = _run_proteomics_limma_backend(
+        proteomics_limma_result = _run_nonrna_limma(
+            module_name="proteomics",
             matrix=matrix,
             samples=samples,
             design=design,
@@ -224,26 +252,60 @@ def run_bulk_module(
             figures_dir=figures_dir,
             objects_dir=objects_dir,
             analysis_fields=level_fields,
-            input_artifact=str(input_matrix or inputs.source),
-            source_dataset=_source_dataset(config, module_name),
+            options=working_cfg,
+            config=config,
         )
         backend_execution.append(_bulk_backend_execution_row(proteomics_limma_result, level_fields))
         _merge_backend_artifacts(artifacts, proteomics_limma_result.get("artifacts", {}))
     if module_name == "methylation" and "methylation.dmp.limma_beta" in active_backend_ids:
-        methylation_dmp_result = _run_methylation_dmp_backend(
-            beta_matrix=matrix,
+        methylation_dmp_result = _run_nonrna_limma(
+            module_name="methylation",
+            matrix=matrix,
             samples=samples,
             design=design,
             tables_dir=tables_dir,
             figures_dir=figures_dir,
             objects_dir=objects_dir,
             analysis_fields=level_fields,
-            input_artifact=str(input_matrix or inputs.source),
-            source_dataset=_source_dataset(config, module_name),
+            options=working_cfg,
+            config=config,
         )
         backend_execution.append(_bulk_backend_execution_row(methylation_dmp_result, level_fields))
         _merge_backend_artifacts(artifacts, methylation_dmp_result.get("artifacts", {}))
-    if module_name in {"rnaseq", "proteomics", "methylation"}:
+    if module_name == "proteomics":
+        display = stats
+        if proteomics_limma_result and proteomics_limma_result["status"] == "ready":
+            display = pd.read_csv(artifacts["tables"]["limma_de_results"], sep="\t", dtype={"protein_id": str})
+            display["feature_id"] = display["protein_id"]
+            display["log2FC"] = display["log2_abundance_delta"]
+        artifacts["tables"].update(proteomics.write_protein_results(matrix, display, working_cfg, tables_dir))
+    if module_name == "methylation":
+        if methylation_dmp_result is None:
+            artifacts["tables"]["annotation_ready_dmp"] = write_table(
+                stats.assign(probe_id=stats["feature_id"]), tables_dir, "annotation_ready_dmp")
+        if "methylation_dmr_results" not in artifacts["tables"]:
+            reason = "missing_probe_annotation" if not working_cfg.get("probe_annotation") else "dmp_backend_not_ready"
+            artifacts["tables"]["methylation_dmr_results"] = write_table(
+                pd.DataFrame([{"status": "skipped", "reason": reason}]), tables_dir, "methylation_dmr_results")
+    if module_name == "wgcna":
+        wgcna_result = run_wgcna(matrix, inputs.clinical, tables_dir, figures_dir, objects_dir, config,
+                                working_cfg, design, analysis_level=level_fields["analysis_level"])
+        wgcna_result["backend_id"] = "wgcna.blockwiseModules"
+        backend_execution.append(_bulk_backend_execution_row(wgcna_result, level_fields))
+        _merge_backend_artifacts(artifacts, wgcna_result["artifacts"])
+        warnings.extend(wgcna_result.get("warnings", []))
+    executed = {"proteomics": proteomics_limma_result, "methylation": methylation_dmp_result,
+                "wgcna": wgcna_result, "rnaseq": rnaseq_de_result}.get(module_name)
+    if executed:
+        method_details.update(backend_status=executed["status"], **executed.get("methods", {}))
+        method_details.setdefault("backend", executed["backend_id"])
+        if module_name == "wgcna" and executed["status"] == "ready":
+            method_details["testing"] = "WGCNA::blockwiseModules; Pearson module–trait correlations with BH FDR"
+        if module_name == "rnaseq" and executed["status"] == "ready":
+            method_details["testing"] = executed["backend_id"]
+    _write_method_summary(Path(artifacts["tables"]["method_summary"]), module_name, inputs.source, stats, method_details)
+    if module_name == "rnaseq" or (module_name == "proteomics" and
+                                  (not proteomics_limma_result or proteomics_limma_result["status"] == "ready")):
         de_table_key = next(
             (key for key in ("de_results", "limma_de_results", "dmp_limma_results", "differential_results") if key in artifacts["tables"]),
             None,
@@ -256,6 +318,10 @@ def run_bulk_module(
                 output_dir=output_dir,
                 analysis_level=str(level_fields.get("analysis_level") or "smoke_backend"),
             )
+            if module_name == "proteomics" and enrichment.get("status") != "ready":
+                enrichment = proteomics.proteomics_ora(
+                    display, config, tables_dir, figures_dir, level_fields["analysis_level"],
+                ) or enrichment
             for key, path_str in (enrichment.get("artifacts") or {}).items():
                 if key in {"enrichment_dotplot", "enrichment_gsea_curve"}:
                     if Path(path_str).is_file():
@@ -308,6 +374,11 @@ def run_bulk_module(
     if proteomics_limma_result is not None and proteomics_limma_result.get("status") != "ready":
         module_status = f"partial:proteomics_limma_backend_{proteomics_limma_result.get('status')}"
         skip_reasons.append(str(proteomics_limma_result.get("skip_reason") or "proteomics_limma_backend_not_ready"))
+    if wgcna_result is not None and wgcna_result["status"] != "ready":
+        skip_reasons.append(wgcna_result["skip_reason"])
+        if not level_fields.get("is_demo"):
+            module_status = "skipped"
+            level_fields.update(delivery_allowed=False, validation_evidence_allowed=False, non_delivery_reason=skip_reasons[-1])
     if methylation_dmp_result is not None and methylation_dmp_result.get("status") != "ready":
         module_status = f"partial:methylation_dmp_backend_{methylation_dmp_result.get('status')}"
         skip_reasons.append(str(methylation_dmp_result.get("skip_reason") or "methylation_dmp_backend_not_ready"))
@@ -318,7 +389,7 @@ def run_bulk_module(
         status=module_status,
         artifacts=artifacts,
         analysis_fields=level_fields,
-        warnings=list(inputs.warnings),
+        warnings=warnings,
         skip_reasons=skip_reasons,
     )
 
@@ -368,7 +439,7 @@ def run_bulk_module(
         "limitations": list(known_limitations(module_name)),
         "handoff": handoff_plan(module_name),
         "reproducible_command": f"ultimate run --config {config.get('_config_path', '<config.yaml>')}",
-        "warnings": list(inputs.warnings),
+        "warnings": warnings,
         "skip_reasons": skip_reasons,
     }
     if prognosis:
@@ -397,6 +468,25 @@ def _blocked_prognosis_manifest(module_name: str, key: str, tables_dir: Path, re
         non_delivery_reason=reason, skip_reasons=[reason], warnings=[], manifest_path=str(path),
         artifacts={"tables": {"survival_status": str(status_path)}, "figures": {}, "objects": {}, "reports": {}},
         prognosis={"status": "blocked", "reason": reason},
+    )
+    manifest["artifacts"]["reports"].update(write_module_report_bundle(manifest, reports_dir))
+    path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+    return manifest
+
+
+def _blocked_bulk_manifest(module_name, reason, tables_dir, reports_dir, tables=None):
+    status = write_table(pd.DataFrame([{"status": "blocked", "reason": reason}]), tables_dir, "bulk_input_status")
+    path = tables_dir / "module_manifest.json"
+    manifest = dict(
+        module=module_name, title_cn=MODULE_SPECS[module_name].title_cn, status="blocked",
+        analysis_level="smoke_backend", delivery_allowed=False, validation_evidence_allowed=False,
+        non_delivery_reason=reason, skip_reasons=[reason], warnings=[], manifest_path=str(path),
+        artifacts={"tables": {**(tables or {}), "bulk_input_status": status}, "figures": {}, "objects": {}, "reports": {}},
+        limitations=list(known_limitations(module_name)), handoff=handoff_plan(module_name),
+    )
+    manifest["artifacts"]["tables"]["module_qc_manifest"] = write_module_qc_manifest(
+        module_name=module_name, tables_dir=tables_dir, status="blocked", artifacts=manifest["artifacts"],
+        analysis_fields=manifest, warnings=[], skip_reasons=[reason],
     )
     manifest["artifacts"]["reports"].update(write_module_report_bundle(manifest, reports_dir))
     path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -480,7 +570,7 @@ def _load_bulk_inputs(module_name: str, module_cfg: dict[str, Any], samples: pd.
     )
     ingestion_evidence: dict[str, Any] = {}
     if matrix_path is not None:
-        matrix = _read_matrix(matrix_path, fill_missing=module_name not in PROGNOSIS_MODULES)
+        matrix = _read_matrix(matrix_path, fill_missing=module_name not in (PROGNOSIS_MODULES | NONRNA_MODULES))
         source = str(matrix_path)
         raw_p = Path(matrix_path).resolve()
         raw_features = int(matrix.shape[0])
@@ -523,9 +613,14 @@ def _load_bulk_inputs(module_name: str, module_cfg: dict[str, Any], samples: pd.
     if clinical_path is not None:
         clinical = pd.read_csv(clinical_path, sep=None, engine="python", dtype={"sample_id": str})
     else:
-        clinical = _clinical_from_samples(samples, matrix) if module_name not in PROGNOSIS_MODULES else samples.copy()
+        clinical = samples.copy() if module_name in (PROGNOSIS_MODULES | {"wgcna"}) else _clinical_from_samples(samples, matrix)
         if module_name in PROGNOSIS_MODULES:
             warnings.append("clinical_table_missing_sample_metadata_used")
+    if module_name == "wgcna" and clinical_path is not None and "sample_id" in clinical and "sample_id" in samples:
+        clinical["sample_id"] = clinical["sample_id"].astype(str)
+        metadata = samples.assign(sample_id=samples["sample_id"].astype(str))
+        extra = ["sample_id", *[column for column in clinical if column not in metadata]]
+        clinical = metadata.merge(clinical[extra], on="sample_id", how="left")
     if module_name not in PROGNOSIS_MODULES:
         matrix = _align_matrix_to_samples(matrix, samples)
     return BulkInputs(matrix=matrix, clinical=clinical, source=source, warnings=tuple(warnings), ingestion_evidence=ingestion_evidence)
@@ -568,7 +663,7 @@ def _read_matrix(path: Path, *, fill_missing: bool = True) -> pd.DataFrame:
 
 def _demo_matrix(module_name: str, samples: pd.DataFrame) -> pd.DataFrame:
     sample_ids = list(samples["sample_id"].astype(str)) if "sample_id" in samples.columns else ["CTRL_1", "CTRL_2", "TRT_1", "TRT_2"]
-    rng = np.random.default_rng(abs(hash(("bulk", module_name))) % 2**32)
+    rng = np.random.default_rng(42)
     prefix = {
         "rnaseq": "GENE",
         "methylation": "cg",
@@ -618,35 +713,39 @@ def _align_matrix_to_samples(matrix: pd.DataFrame, samples: pd.DataFrame) -> pd.
 
 
 def _normalize_matrix(module_name: str, matrix: pd.DataFrame) -> pd.DataFrame:
-    numeric = matrix.apply(pd.to_numeric, errors="coerce").replace([np.inf, -np.inf], np.nan).fillna(0.0)
+    numeric = matrix.apply(pd.to_numeric, errors="coerce").replace([np.inf, -np.inf], np.nan)
+    if module_name == "proteomics":
+        return proteomics.prepare_abundance(numeric, {})[2]
+    if module_name == "methylation":
+        return numeric
+    if module_name != "wgcna":
+        numeric = numeric.fillna(0.0)
     if module_name == "rnaseq":
         lib_sizes = numeric.sum(axis=0).replace(0, np.nan)
         cpm = numeric.divide(lib_sizes, axis=1) * 1_000_000
         return np.log2(cpm.fillna(0.0) + 1.0)
-    if module_name == "methylation":
-        return numeric.clip(0.0, 1.0)
-    if module_name in {"proteomics", "publicdb", "wgcna", "single_gene", "clinical_assoc"}:
+    if module_name in {"publicdb", "wgcna", "single_gene", "clinical_assoc"}:
         return np.log2(numeric.clip(lower=0) + 1.0) if (numeric.min().min() >= 0 and numeric.max().max() > 50) else numeric
     return numeric
 
 
-def _differential_stats(matrix: pd.DataFrame, samples: pd.DataFrame, design: dict[str, Any]) -> pd.DataFrame:
+def _differential_stats(matrix: pd.DataFrame, samples: pd.DataFrame, design: dict[str, Any], *, observed_only=False) -> pd.DataFrame:
     condition_column = str(design.get("condition_column", "condition"))
     control = str(design.get("control", "control"))
     case = str(design.get("case", "treated"))
     lookup = {}
     if condition_column in samples.columns and "sample_id" in samples.columns:
         lookup = dict(zip(samples["sample_id"].astype(str), samples[condition_column].astype(str)))
-    control_cols = [col for col in matrix.columns if lookup.get(str(col), control) == control]
+    control_cols = [col for col in matrix.columns if lookup.get(str(col), None if observed_only else control) == control]
     case_cols = [col for col in matrix.columns if lookup.get(str(col), case) == case]
-    if not control_cols or not case_cols:
+    if not observed_only and (not control_cols or not case_cols):
         midpoint = max(1, matrix.shape[1] // 2)
         control_cols = list(matrix.columns[:midpoint])
         case_cols = list(matrix.columns[midpoint:])
     # Reuse the Welch t implementation so the main module flow and the
     # two-group backends agree on p-values; keep the legacy column names for
     # downstream compatibility.
-    welch = _two_group_stats(matrix, control_cols, case_cols)
+    welch = _two_group_stats(matrix, control_cols, case_cols, observed_only=observed_only)
     return pd.DataFrame(
         {
             "feature_id": welch["feature_id"].to_numpy(),
@@ -699,48 +798,27 @@ def _write_common_tables(
     stats.to_csv(paths["differential_results"], sep="\t", index=False)
     stats.head(30).to_csv(paths["top_features"], sep="\t", index=False)
     samples.to_csv(paths["sample_summary"], sep="\t", index=False)
-    pd.DataFrame(
-        [
-            {"field": "module", "value": module_name},
-            {"field": "backend", "value": "python"},
-            {"field": "input_source", "value": inputs.source},
-            {"field": "normalization", "value": _normalization_label(module_name)},
-            {"field": "testing", "value": "two-group z-score proxy with Benjamini-Hochberg FDR"},
-        ]
-    ).to_csv(paths["method_summary"], sep="\t", index=False)
     return {key: str(path) for key, path in paths.items()}
+
+
+def _write_method_summary(path, module_name, source, stats, details):
+    testing = ", ".join(sorted(set(stats["test_method"].dropna()))) or "no_estimable_features"
+    rows = {"module": module_name, "backend": "python", "input_source": source,
+            "normalization": _normalization_label(module_name), "testing": testing}
+    rows.update(details)
+    pd.DataFrame(rows.items(), columns=["field", "value"]).to_csv(path, sep="\t", index=False)
 
 
 def _normalization_label(module_name: str) -> str:
     return {
         "rnaseq": "log2(CPM+1)",
-        "methylation": "beta values clipped to [0,1]",
+        "methylation": "Beta range and missingness QC; M-value transform for limma",
         "proteomics": "log2 abundance when count-scale",
         "publicdb": "expression matrix scale-preserving/log2 when count-scale",
         "wgcna": "expression matrix scale-preserving/log2 when count-scale",
         "single_gene": "expression matrix scale-preserving/log2 when count-scale",
         "clinical_assoc": "feature matrix scale-preserving/log2 when count-scale",
     }.get(module_name, "numeric matrix")
-
-
-def _write_module_tables(
-    module_name: str,
-    matrix: pd.DataFrame,
-    stats: pd.DataFrame,
-    samples: pd.DataFrame,
-    inputs: BulkInputs,
-    tables_dir: Path,
-    module_cfg: dict[str, Any],
-) -> dict[str, str]:
-    if module_name == "rnaseq":
-        return _rnaseq_tables(matrix, stats, tables_dir)
-    if module_name == "methylation":
-        return _methylation_tables(matrix, stats, tables_dir)
-    if module_name == "proteomics":
-        return _proteomics_tables(matrix, stats, tables_dir)
-    if module_name == "wgcna":
-        return _wgcna_tables(matrix, inputs.clinical, tables_dir)
-    return {}
 
 
 def _rnaseq_tables(matrix: pd.DataFrame, stats: pd.DataFrame, tables_dir: Path) -> dict[str, str]:
@@ -755,88 +833,6 @@ def _rnaseq_tables(matrix: pd.DataFrame, stats: pd.DataFrame, tables_dir: Path) 
     ).to_csv(counts_qc, sep="\t", index=False)
     stats.loc[:, ["feature_id", "log2FC", "padj"]].to_csv(enrich, sep="\t", index=False)
     return {"rnaseq_count_qc": str(counts_qc), "enrichment_ready_genes": str(enrich)}
-
-
-def _methylation_tables(matrix: pd.DataFrame, stats: pd.DataFrame, tables_dir: Path) -> dict[str, str]:
-    mvalue = tables_dir / "m_value_matrix.tsv"
-    qc = tables_dir / "methylation_qc.tsv"
-    dmp = tables_dir / "annotation_ready_dmp.tsv"
-    beta = matrix.clip(1e-4, 1 - 1e-4)
-    np.log2(beta / (1 - beta)).to_csv(mvalue, sep="\t")
-    pd.DataFrame(
-        {
-            "sample_id": beta.columns.astype(str),
-            "median_beta": beta.median(axis=0).to_numpy(),
-            "mean_beta": beta.mean(axis=0).to_numpy(),
-        }
-    ).to_csv(qc, sep="\t", index=False)
-    stats.assign(probe_id=stats["feature_id"]).to_csv(dmp, sep="\t", index=False)
-    return {"m_value_matrix": str(mvalue), "methylation_qc": str(qc), "annotation_ready_dmp": str(dmp)}
-
-
-def _proteomics_tables(matrix: pd.DataFrame, stats: pd.DataFrame, tables_dir: Path) -> dict[str, str]:
-    abundance = tables_dir / "normalized_abundance.tsv"
-    qc = tables_dir / "abundance_qc.tsv"
-    missingness = tables_dir / "missingness_summary.tsv"
-    differential = tables_dir / "differential_proteins.tsv"
-    enrichment = tables_dir / "enrichment_handoff.tsv"
-    ppi = tables_dir / "ppi_export.tsv"
-    matrix.to_csv(abundance, sep="\t")
-    pd.DataFrame(
-        {
-            "sample_id": matrix.columns.astype(str),
-            "median_abundance": matrix.median(axis=0).to_numpy(),
-            "missing_fraction": matrix.isna().mean(axis=0).to_numpy(),
-            "detected_proteins": matrix.notna().sum(axis=0).to_numpy(),
-        }
-    ).to_csv(qc, sep="\t", index=False)
-    pd.DataFrame(
-        {
-            "feature_id": matrix.index.astype(str),
-            "missing_fraction": matrix.isna().mean(axis=1).to_numpy(),
-            "detected_samples": matrix.notna().sum(axis=1).to_numpy(),
-            "mean_abundance": matrix.mean(axis=1).to_numpy(),
-        }
-    ).to_csv(missingness, sep="\t", index=False)
-    stats.assign(
-        backend_note="Python MVP differential abundance proxy; use limma backend for publication-grade proteomics DE."
-    ).to_csv(differential, sep="\t", index=False)
-    stats.loc[:, ["feature_id", "log2FC", "padj"]].assign(
-        handoff_type="GO/KEGG/PPI enrichment input",
-        protein_identifier_scope="feature_id_or_gene_symbol_from_input",
-    ).to_csv(enrichment, sep="\t", index=False)
-    top = stats.head(40)["feature_id"].astype(str).tolist()
-    ppi_rows = []
-    for left, right in zip(top[0::2], top[1::2]):
-        ppi_rows.append(
-            {
-                "protein_a": left,
-                "protein_b": right,
-                "edge_type": "correlation_network_handoff",
-                "score": "",
-                "warning": "PPI export is an input table for STRING/Cytoscape, not inferred physical interaction evidence.",
-            }
-        )
-    pd.DataFrame(
-        ppi_rows
-        or [
-            {
-                "protein_a": str(matrix.index[0]) if len(matrix.index) else "",
-                "protein_b": "",
-                "edge_type": "correlation_network_handoff",
-                "score": "",
-                "warning": "PPI export requires at least two proteins.",
-            }
-        ]
-    ).to_csv(ppi, sep="\t", index=False)
-    return {
-        "normalized_abundance": str(abundance),
-        "abundance_qc": str(qc),
-        "missingness_summary": str(missingness),
-        "differential_proteins": str(differential),
-        "enrichment_handoff": str(enrichment),
-        "ppi_export": str(ppi),
-    }
 
 
 def _matrix_to_tsv(matrix: pd.DataFrame, path: Path) -> None:
@@ -870,205 +866,155 @@ def _r_engine_available(module_name: str, script: str, required_package: str) ->
     return "ready", str(script_path)
 
 
-def _try_r_limma(
-    *,
-    matrix: pd.DataFrame,
-    samples: pd.DataFrame,
-    design: dict[str, Any],
-    script: str,
-    module_name: str,
-    tables_dir: Path,
-    objects_dir: Path,
-    result_path: Path,
-    object_path: Path,
-) -> tuple[bool, str, pd.DataFrame | None]:
-    """Run a real R limma backend when its engine is installed.
-
-    Returns ``(used_r, detail, result)``. When R/limma is missing this returns
-    ``(False, reason, None)`` and the caller records an honest python fallback.
-    """
-    status, detail = _r_engine_available(module_name, script, "limma")
+def _try_r_limma(matrix, samples, design, module_name, script, paths, options):
+    status, script_path = _r_engine_available(module_name, script, "limma")
     if status != "ready":
-        return False, detail, None
-    matrix_tsv = tables_dir / f"{module_name}_limma_input_matrix.tsv"
-    samples_tsv = tables_dir / f"{module_name}_limma_input_samples.tsv"
+        return {"status": "skipped", "reason": script_path}, None
+    directory = paths["result"].parent
+    matrix_tsv = directory / f"{module_name}_limma_input_matrix.tsv"
+    samples_tsv = directory / f"{module_name}_limma_input_samples.tsv"
     _matrix_to_tsv(matrix, matrix_tsv)
     samples.to_csv(samples_tsv, sep="\t", index=False)
     command = [
-        str(resolve_rscript(module_name)), str(detail),
+        str(resolve_rscript(module_name)), script_path,
         "--matrix", str(matrix_tsv), "--samples", str(samples_tsv),
-        "--output", str(result_path), "--object", str(object_path),
+        "--output", str(paths["result"]), "--object", str(paths["rds"]),
         "--condition-column", str(design.get("condition_column", "condition")),
         "--control", str(design.get("control", "control")),
         "--case", str(design.get("case", "treated")),
+        "--options", json.dumps(options), "--design-log", str(paths["design"]),
+        "--exclusions", str(paths["exclusions"]), "--sensitivity", str(paths["sensitivity"]),
     ]
     try:
-        completed = subprocess.run(command, check=True, capture_output=True, text=True, timeout=900)
+        completed = subprocess.run(command, check=False, capture_output=True, text=True, timeout=900)
+        if completed.returncode:
+            (directory / f"{module_name}_limma_engine.log").write_text(completed.stdout + completed.stderr)
+            return {"status": "skipped", "reason": "r_limma_failed"}, None
         payload = json.loads(completed.stdout.strip().splitlines()[-1])
         if payload.get("status") != "ready":
-            return False, str(payload.get("reason", "r_backend_not_ready")), None
-    except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired, ValueError, IndexError) as exc:
-        return False, f"r_limma_failed:{type(exc).__name__}", None
-    if not result_path.exists():
-        return False, "r_limma_no_output", None
-    return True, "R_limma", pd.read_csv(result_path, sep="\t")
+            return payload, None
+        result = pd.read_csv(paths["result"], sep="\t", dtype={"feature_id": str, "region_id": str, "probe_id": str})
+    except (OSError, subprocess.TimeoutExpired, ValueError, IndexError) as exc:
+        return {"status": "skipped", "reason": f"r_limma_failed:{type(exc).__name__}"}, None
+    return payload, result
 
 
-def _run_proteomics_limma_backend(
-    *,
-    matrix: pd.DataFrame,
-    samples: pd.DataFrame,
-    design: dict[str, Any],
-    tables_dir: Path,
-    figures_dir: Path,
-    objects_dir: Path,
-    analysis_fields: dict[str, Any],
-    input_artifact: str,
-    source_dataset: str,
-) -> dict[str, Any]:
-    backend_id = "proteomics.de.limma_optional"
-    paths = _backend_paths(tables_dir, figures_dir, objects_dir, prefix="proteomics_limma", result_name="limma_de_results")
+def _run_nonrna_limma(*, module_name, matrix, samples, design, tables_dir, figures_dir, objects_dir,
+                      analysis_fields, options, config):
+    protein = module_name == "proteomics"
+    backend_id = "proteomics.de.limma_optional" if protein else "methylation.dmp.limma_beta"
+    prefix = "proteomics_limma" if protein else "methylation_dmp"
+    result_key = "limma_de_results" if protein else "dmp_limma_results"
+    feature = "protein_id" if protein else "region_id"
+    effect = "log2_abundance_delta" if protein else "m_value_delta"
+    warning = ("蛋白差异基于丰度统计。共丰度相关不能写成真实物理互作。"
+               if protein else f"DMP 不是完整 DMR。{methylation.DMR_WARNING}")
+    paths = _backend_paths(tables_dir, figures_dir, objects_dir, prefix=prefix, result_name=result_key)
+    design_key, exclusion_key = f"{module_name}_design_covariates", f"{module_name}_model_exclusions"
+    paths.update(rds=objects_dir / f"{prefix}_backend.rds", design=tables_dir / f"{design_key}.tsv",
+                 exclusions=tables_dir / f"{exclusion_key}.tsv",
+                 sensitivity=tables_dir / "proteomics_imputation_sensitivity.tsv")
     group = _validated_two_group_columns(matrix, samples, design, min_per_group=2)
-    warning = "蛋白差异是 abundance table 统计结果；相关网络/PPI 仍为 handoff，不能写成真实物理互作或机制证明。"
     if group["status"] != "ready":
         return _write_bulk_backend_skip(paths, backend_id, analysis_fields, group["reason"], warning)
-    used_r, r_detail, r_result = _try_r_limma(
-        matrix=matrix, samples=samples, design=design,
-        script="proteomics_limma_backend.R", module_name="proteomics",
-        tables_dir=tables_dir, objects_dir=objects_dir,
-        result_path=paths["result"], object_path=paths["object"],
-    )
-    if used_r and r_result is not None and ("protein_id" in r_result.columns or "feature_id" in r_result.columns):
-        rename_map: dict[str, str] = {}
-        if "protein_id" not in r_result.columns and "feature_id" in r_result.columns:
-            rename_map["feature_id"] = "protein_id"
-        if "log2_abundance_delta" not in r_result.columns:
-            if "log2FC" in r_result.columns:
-                rename_map["log2FC"] = "log2_abundance_delta"
-            elif "logFC" in r_result.columns:
-                rename_map["logFC"] = "log2_abundance_delta"
-        result = r_result.rename(columns=rename_map) if rename_map else r_result
-        method_label = "limma::lmFit+eBayes (R)"
-    else:
-        result = _two_group_stats(matrix, group["control_cols"], group["case_cols"]).rename(
-            columns={"feature_id": "protein_id", "log2FC": "log2_abundance_delta"}
+
+    model = {key: options.get(key, design.get(key)) for key in ("covariates", "batch_column", "block_column")}
+    if not protein:
+        model["block_column"] = None
+    model["imputation"] = options.get("imputation", "none") if protein else "none"
+    if protein:
+        model.update(
+            min_valid_fraction_per_group=float(options.get("min_valid_fraction_per_group", 0.5)),
+            imputation_seed=int(options.get("imputation_seed", 7)),
+            minprob_shift=float(options.get("minprob_shift", 1.8)),
+            minprob_width=float(options.get("minprob_width", 0.3)),
         )
-        method_label = f"welch_t_python_fallback_not_limma_not_for_production:{r_detail}"
+        if (model["imputation"] not in {"none", "minprob", "knn"}
+                or not 0 <= model["min_valid_fraction_per_group"] <= 1
+                or not 0 <= model["imputation_seed"] <= 2**31 - 1
+                or not np.isfinite(model["minprob_width"]) or model["minprob_width"] <= 0
+                or not np.isfinite(model["minprob_shift"]) or model["minprob_shift"] < 0):
+            return _write_bulk_backend_skip(paths, backend_id, analysis_fields, "invalid_proteomics_model_configuration", warning)
+
+    script = "proteomics_limma_backend.R" if protein else "methylation_dmp_limma.R"
+    payload, result = _try_r_limma(matrix, samples, design, module_name, script, paths, model)
+    reason = payload.get("reason", "")
+    high_level = analysis_fields.get("analysis_level") == "production_backend"
+    test_matrix = matrix if protein else methylation.m_values(matrix)
+    table_artifacts = {key: str(paths[name]) for key, name in [(design_key, "design"), (exclusion_key, "exclusions")]
+                       if paths[name].is_file()}
+    if result is None:
+        can_preview = (reason in {"dependency_missing:Rscript", "dependency_missing:limma"} and not high_level
+                       and not any(model[k] for k in ("batch_column", "block_column", "covariates"))
+                       and model["imputation"] == "none")
+        if not can_preview:
+            outcome = _write_bulk_backend_skip(paths, backend_id, analysis_fields, reason or "r_limma_not_ready", warning)
+            outcome["artifacts"]["tables"].update(table_artifacts)
+            return outcome
+        control, case = group["control_cols"], group["case_cols"]
+        valid_control, valid_case = matrix[control].count(axis=1), matrix[case].count(axis=1)
+        fraction = model.get("min_valid_fraction_per_group", 0)
+        keep = valid_control.ge(max(2, math.ceil(len(control) * fraction))) & valid_case.ge(max(2, math.ceil(len(case) * fraction)))
+        if not keep.any():
+            return _write_bulk_backend_skip(paths, backend_id, analysis_fields, "no_estimable_features", warning)
+        result = _two_group_stats(test_matrix.loc[keep], control, case, observed_only=True)
+        result = result.rename(columns={"feature_id": feature, "log2FC": effect, "pvalue": "P.Value", "statistic": "t"})
+        result["logFC"] = result[effect]
+        result["AveExpr"] = result[feature].map(test_matrix.mean(axis=1))
+        result["n_valid_control"] = result[feature].map(valid_control)
+        result["n_valid_case"] = result[feature].map(valid_case)
+        if protein:
+            result["log2FC"] = result[effect]
+            result["imputed_fraction"] = 0.0
+        else:
+            result["mean_beta_control"] = result[feature].map(matrix[control].mean(axis=1))
+            result["mean_beta_case"] = result[feature].map(matrix[case].mean(axis=1))
+            result["beta_delta"] = result["mean_beta_case"] - result["mean_beta_control"]
+        result["method"] = f"welch_t_python_fallback_not_limma_not_for_production:{reason}"
+    elif protein:
+        result["protein_id"] = result["feature_id"].astype(str)
+        result[effect] = result["logFC"]
+    result = result.sort_values(["padj", "P.Value"], na_position="last")
     result.insert(0, "backend_id", backend_id)
-    result["method"] = method_label
     result["method_boundary"] = warning
     result["control_group"] = group["control"]
     result["case_group"] = group["case"]
+    figure_artifacts = {f"{prefix}_volcano": str(paths["volcano"]), f"{prefix}_heatmap": str(paths["heatmap"])}
+    if protein:
+        figure_artifacts["proteomics_ma_plot"] = proteomics.write_ma_plot(result, figures_dir)
+        if model["imputation"] != "none" and paths["sensitivity"].is_file():
+            proteomics.finish_sensitivity(paths["sensitivity"])
+            table_artifacts["proteomics_imputation_sensitivity"] = str(paths["sensitivity"])
+    else:
+        result, extra_tables, extra_figures = methylation.methylation_context(result, options, config, tables_dir, figures_dir)
+        table_artifacts.update(extra_tables)
+        table_artifacts["annotation_ready_dmp"] = write_table(result, tables_dir, "annotation_ready_dmp")
+        figure_artifacts.update(extra_figures)
     result.to_csv(paths["result"], sep="\t", index=False)
     _write_backend_status(paths["status"], backend_id, "ready", "", analysis_fields, warning, group)
-    _write_backend_versions(paths["versions"], backend_id)
-    _write_backend_manifest(paths["manifest"], backend_id, "ready", "", analysis_fields, warning, paths, group)
+    _write_backend_versions(paths["versions"], backend_id, payload.get("limma_version", "not_run_or_unreported"))
+    used_paths = {key: path for key, path in paths.items() if path.is_file() or key in {"volcano", "heatmap", "object", "manifest"}}
+    _write_backend_manifest(paths["manifest"], backend_id, "ready", "", analysis_fields, warning, used_paths, group)
     _write_bulk_backend_object(paths["object"], backend_id, "ready", result.head(100), warning)
-    _write_backend_volcano(result.rename(columns={"protein_id": "feature_id", "log2_abundance_delta": "log2FC"}), paths["volcano"], title="Proteomics limma-style DE")
-    _write_backend_heatmap(matrix, group["control_cols"] + group["case_cols"], result["protein_id"].astype(str).head(40).tolist(), paths["heatmap"], title="Proteomics differential abundance")
-    return {
-        "backend_id": backend_id,
-        "status": "ready",
-        "analysis_level": analysis_fields.get("analysis_level") or "smoke_backend",
-        "skip_reason": "",
-        "interpretation_warning": warning,
-        "artifacts": {
-            "tables": {
-                "limma_de_results": str(paths["result"]),
-                "proteomics_limma_backend_status": str(paths["status"]),
-                "proteomics_limma_backend_manifest": str(paths["manifest"]),
-                "proteomics_limma_backend_versions": str(paths["versions"]),
-            },
-            "figures": {
-                "proteomics_limma_volcano": str(paths["volcano"]),
-                "proteomics_limma_heatmap": str(paths["heatmap"]),
-            },
-            "objects": {"proteomics_limma_backend_object": str(paths["object"])},
-        },
+    _write_backend_volcano(result.assign(log2FC=result[effect]), paths["volcano"], title=f"{module_name.capitalize()} differential test")
+    _write_backend_heatmap(test_matrix, group["control_cols"] + group["case_cols"],
+                           result[feature].astype(str).head(40).tolist(), paths["heatmap"], title=f"{module_name.capitalize()} differential features")
+    objects = {f"{prefix}_backend_object": str(paths["object"])}
+    if paths["rds"].is_file():
+        objects[f"{prefix}_backend_rds"] = str(paths["rds"])
+    table_artifacts.update({result_key: str(paths["result"]), f"{prefix}_backend_status": str(paths["status"]),
+                            f"{prefix}_backend_manifest": str(paths["manifest"]), f"{prefix}_backend_versions": str(paths["versions"])})
+    methods = {
+        "backend": "R limma" if payload.get("status") == "ready" else "Python Welch preview",
+        "testing": result["method"].iloc[0], "ebayes_mode": payload.get("ebayes_mode", "not_applied"),
+        "imputation": payload.get("imputation", "none"),
+        "batch_column": model["batch_column"] or "", "covariates": json.dumps(model["covariates"] or []),
+        "block_column": model["block_column"] or "", "block_correlation": payload.get("block_correlation"),
     }
-
-
-def _run_methylation_dmp_backend(
-    *,
-    beta_matrix: pd.DataFrame,
-    samples: pd.DataFrame,
-    design: dict[str, Any],
-    tables_dir: Path,
-    figures_dir: Path,
-    objects_dir: Path,
-    analysis_fields: dict[str, Any],
-    input_artifact: str,
-    source_dataset: str,
-) -> dict[str, Any]:
-    backend_id = "methylation.dmp.limma_beta"
-    paths = _backend_paths(tables_dir, figures_dir, objects_dir, prefix="methylation_dmp", result_name="dmp_limma_results")
-    mvalue_summary = tables_dir / "methylation_mvalue_summary.tsv"
-    beta = beta_matrix.clip(1e-4, 1 - 1e-4)
-    mvalues = np.log2(beta / (1 - beta))
-    pd.DataFrame(
-        {
-            "sample_id": beta.columns.astype(str),
-            "mean_beta": beta.mean(axis=0).to_numpy(),
-            "median_beta": beta.median(axis=0).to_numpy(),
-            "mean_m_value": mvalues.mean(axis=0).to_numpy(),
-            "median_m_value": mvalues.median(axis=0).to_numpy(),
-        }
-    ).to_csv(mvalue_summary, sep="\t", index=False)
-    warning = "DMP 是 CpG/region-level beta/M-value 统计差异，不是完整 DMR；IDAT、scBS-seq、CUT&Tag/CUT&RUN 不能混用统计假设。"
-    group = _validated_two_group_columns(mvalues, samples, design, min_per_group=2)
-    if group["status"] != "ready":
-        skipped = _write_bulk_backend_skip(paths, backend_id, analysis_fields, group["reason"], warning)
-        skipped["artifacts"]["tables"]["methylation_mvalue_summary"] = str(mvalue_summary)
-        return skipped
-    used_r, r_detail, r_result = _try_r_limma(
-        matrix=beta, samples=samples, design=design,
-        script="methylation_dmp_limma.R", module_name="methylation",
-        tables_dir=tables_dir, objects_dir=objects_dir,
-        result_path=paths["result"], object_path=paths["object"],
-    )
-    if used_r and r_result is not None and "region_id" in r_result.columns:
-        result = r_result
-        method_label = "limma::Mvalue_lmFit+eBayes (R)"
-    else:
-        result = _two_group_stats(mvalues, group["control_cols"], group["case_cols"]).rename(
-            columns={"feature_id": "region_id", "log2FC": "m_value_delta"}
-        )
-        beta_delta = beta[group["case_cols"]].mean(axis=1) - beta[group["control_cols"]].mean(axis=1)
-        result["beta_delta"] = result["region_id"].map(beta_delta.to_dict()).astype(float)
-        method_label = f"welch_t_python_fallback_not_limma_not_for_production:{r_detail}"
-    result.insert(0, "backend_id", backend_id)
-    result["method"] = method_label
-    result["method_boundary"] = warning
-    result["annotation_status"] = "annotation_handoff_required_for_genomic_context"
-    result["control_group"] = group["control"]
-    result["case_group"] = group["case"]
-    result.to_csv(paths["result"], sep="\t", index=False)
-    _write_backend_status(paths["status"], backend_id, "ready", "", analysis_fields, warning, group)
-    _write_backend_versions(paths["versions"], backend_id)
-    _write_backend_manifest(paths["manifest"], backend_id, "ready", "", analysis_fields, warning, paths, group)
-    _write_bulk_backend_object(paths["object"], backend_id, "ready", result.head(100), warning)
-    _write_backend_volcano(result.rename(columns={"region_id": "feature_id", "m_value_delta": "log2FC"}), paths["volcano"], title="Methylation DMP")
-    _write_backend_heatmap(mvalues, group["control_cols"] + group["case_cols"], result["region_id"].astype(str).head(40).tolist(), paths["heatmap"], title="DMP M-value heatmap")
     return {
-        "backend_id": backend_id,
-        "status": "ready",
-        "analysis_level": analysis_fields.get("analysis_level") or "smoke_backend",
-        "skip_reason": "",
-        "interpretation_warning": warning,
-        "artifacts": {
-            "tables": {
-                "dmp_limma_results": str(paths["result"]),
-                "methylation_dmp_backend_status": str(paths["status"]),
-                "methylation_dmp_backend_manifest": str(paths["manifest"]),
-                "methylation_dmp_backend_versions": str(paths["versions"]),
-                "methylation_mvalue_summary": str(mvalue_summary),
-            },
-            "figures": {
-                "methylation_dmp_volcano": str(paths["volcano"]),
-                "methylation_dmp_heatmap": str(paths["heatmap"]),
-            },
-            "objects": {"methylation_dmp_backend_object": str(paths["object"])},
-        },
+        "backend_id": backend_id, "status": "ready", "analysis_level": analysis_fields["analysis_level"],
+        "skip_reason": "", "interpretation_warning": warning, "methods": methods,
+        "artifacts": {"tables": table_artifacts, "figures": figure_artifacts, "objects": objects},
     }
 
 
@@ -1092,6 +1038,9 @@ def _validated_two_group_columns(matrix: pd.DataFrame, samples: pd.DataFrame, de
         return {"status": "skipped", "reason": "missing_samplesheet_with_sample_id", "control": control, "case": case, "control_cols": [], "case_cols": []}
     if condition_column not in samples.columns:
         return {"status": "skipped", "reason": f"missing_condition_column:{condition_column}", "control": control, "case": case, "control_cols": [], "case_cols": []}
+    if samples["sample_id"].astype(str).duplicated().any():
+        return {"status": "skipped", "reason": "duplicate_sample_id", "control": control,
+                "case": case, "control_cols": [], "case_cols": []}
     lookup = dict(zip(samples["sample_id"].astype(str), samples[condition_column].astype(str)))
     control_cols = [col for col in matrix.columns.astype(str) if lookup.get(str(col)) == control]
     case_cols = [col for col in matrix.columns.astype(str) if lookup.get(str(col)) == case]
@@ -1107,7 +1056,7 @@ def _validated_two_group_columns(matrix: pd.DataFrame, samples: pd.DataFrame, de
     return {"status": "ready", "reason": "", "control": control, "case": case, "control_cols": control_cols, "case_cols": case_cols}
 
 
-def _two_group_stats(matrix: pd.DataFrame, control_cols: list[str], case_cols: list[str]) -> pd.DataFrame:
+def _two_group_stats(matrix: pd.DataFrame, control_cols: list[str], case_cols: list[str], *, observed_only=False) -> pd.DataFrame:
     """Welch two-sample t-test with per-feature df and BH FDR.
 
     Small cohorts with unequal variance are where a normal z approximation
@@ -1122,6 +1071,21 @@ def _two_group_stats(matrix: pd.DataFrame, control_cols: list[str], case_cols: l
     control_mean = control.mean(axis=1)
     case_mean = case.mean(axis=1)
     effect = case_mean - control_mean
+    if observed_only:
+        from scipy.stats import t as t_distribution
+
+        n_ctrl, n_case = control.count(axis=1), case.count(axis=1)
+        ctrl_se = control.var(axis=1, ddof=1) / n_ctrl
+        case_se = case.var(axis=1, ddof=1) / n_case
+        se2 = (ctrl_se + case_se).where(n_ctrl.ge(2) & n_case.ge(2)).replace(0, np.nan)
+        df = se2.pow(2) / (ctrl_se.pow(2) / (n_ctrl - 1) + case_se.pow(2) / (n_case - 1))
+        statistic = effect / np.sqrt(se2)
+        pvalue = pd.Series(2 * t_distribution.sf(statistic.abs(), df), index=matrix.index)
+        return pd.DataFrame({
+            "feature_id": matrix.index.astype(str), "control_mean": control_mean, "case_mean": case_mean,
+            "log2FC": effect, "statistic": statistic, "df": df, "pvalue": pvalue, "padj": observed_fdr(pvalue),
+            "test_method": np.where(pvalue.notna(), "welch_t_observed", "not_estimable"),
+        }).sort_values(["padj", "pvalue"]).reset_index(drop=True)
     control_var = control.var(axis=1, ddof=1).fillna(0.0)
     case_var = case.var(axis=1, ddof=1).fillna(0.0)
     n_ctrl, n_case = max(1, len(control_cols)), max(1, len(case_cols))
@@ -1184,7 +1148,8 @@ def _write_bulk_backend_skip(paths: dict[str, Path], backend_id: str, analysis_f
     ).to_csv(paths["result"], sep="\t", index=False)
     _write_backend_status(paths["status"], backend_id, "skipped", reason, analysis_fields, warning, {})
     _write_backend_versions(paths["versions"], backend_id)
-    _write_backend_manifest(paths["manifest"], backend_id, "skipped", reason, analysis_fields, warning, paths, {})
+    _write_backend_manifest(paths["manifest"], backend_id, "skipped", reason, analysis_fields, warning,
+                            {key: path for key, path in paths.items() if key not in {"rds", "sensitivity", "design", "exclusions"}}, {})
     _write_bulk_backend_object(paths["object"], backend_id, "skipped", pd.DataFrame(), warning)
     _write_placeholder_backend_figure(paths["volcano"], title=backend_id, message=reason)
     _write_placeholder_backend_figure(paths["heatmap"], title=backend_id, message=reason)
@@ -1227,14 +1192,14 @@ def _write_backend_status(path: Path, backend_id: str, status: str, reason: str,
     ).to_csv(path, sep="\t", index=False)
 
 
-def _write_backend_versions(path: Path, backend_id: str) -> None:
+def _write_backend_versions(path: Path, backend_id: str, limma_version: str = "not_run") -> None:
     pd.DataFrame(
         [
             {"backend_id": backend_id, "tool": "python", "version": "runtime"},
             {"backend_id": backend_id, "tool": "numpy", "version": np.__version__},
             {"backend_id": backend_id, "tool": "pandas", "version": pd.__version__},
             {"backend_id": backend_id, "tool": "Rscript", "version": "available" if shutil.which("Rscript") else "not_available"},
-            {"backend_id": backend_id, "tool": "limma", "version": "optional_r_backend_not_invoked_by_python_mvp"},
+            {"backend_id": backend_id, "tool": "limma", "version": limma_version},
         ]
     ).to_csv(path, sep="\t", index=False)
 
@@ -1330,79 +1295,9 @@ def _merge_backend_artifacts(artifacts: dict[str, dict[str, str]], backend_artif
 
 
 def _wgcna_tables(matrix: pd.DataFrame, clinical: pd.DataFrame, tables_dir: Path) -> dict[str, str]:
-    """Real WGCNA co-expression modules, or an explicit skipped record.
-
-    The former quantile-binning implementation mislabelled four bins
-    bins as "blue/brown/turquoise/yellow WGCNA modules"; that is removed. A real
-    network needs >= 15 samples and the R ``WGCNA`` package. When either is
-    absent we write a status=skipped table with the concrete reason.
-    """
-    modules = tables_dir / "wgcna_module_assignments.tsv"
-    trait = tables_dir / "wgcna_trait_associations.tsv"
-    status_path = tables_dir / "wgcna_backend_status.tsv"
-    n_samples = matrix.shape[1]
-    if n_samples < 15:
-        reason = f"insufficient_samples_for_wgcna:have_{n_samples}_need_15"
-    else:
-        reason_obj, detail = _r_engine_available("wgcna", "wgcna_backend.R", "WGCNA")
-        reason = "" if reason_obj == "ready" else reason_obj + ":" + detail
-
-    if reason:
-        skip = pd.DataFrame([{"module": "none", "status": "skipped", "skip_reason": reason, "n_samples": n_samples}])
-        skip.to_csv(modules, sep="\t", index=False)
-        skip.to_csv(trait, sep="\t", index=False)
-        pd.DataFrame([{"backend_id": "wgcna.blockwiseModules", "status": "skipped", "reason": reason,
-                       "analysis_level": "skipped", "n_samples": n_samples}]).to_csv(status_path, sep="\t", index=False)
-        return {
-            "wgcna_module_assignments": str(modules),
-            "wgcna_trait_associations": str(trait),
-            "wgcna_backend_status": str(status_path),
-            "wgcna_status": "skipped",
-            "wgcna_skip_reason": reason,
-        }
-
-    rscript = resolve_rscript("wgcna")
-    script_path = resolve_packaged_asset("scripts", "R", "wgcna_backend.R")
-    matrix_tsv = tables_dir / "wgcna_input_matrix.tsv"
-    samples_tsv = tables_dir / "wgcna_input_samples.tsv"
-    _matrix_to_tsv(matrix, matrix_tsv)
-    samples = clinical.copy()
-    if "sample_id" not in samples.columns:
-        samples["sample_id"] = matrix.columns.astype(str)
-    samples.to_csv(samples_tsv, sep="\t", index=False)
-    object_path = tables_dir.parents[1] / "objects" / "wgcna" / "wgcna_backend.rds"
-    object_path.parent.mkdir(parents=True, exist_ok=True)
-    trait_column = "condition" if "condition" in samples.columns else ""
-    command = [
-        str(rscript), str(script_path),
-        "--matrix", str(matrix_tsv), "--samples", str(samples_tsv),
-        "--modules", str(modules), "--trait", str(trait),
-        "--object", str(object_path), "--trait-column", trait_column,
-    ]
-    try:
-        completed = subprocess.run(command, check=True, capture_output=True, text=True, timeout=1800)
-        payload = json.loads(completed.stdout.strip().splitlines()[-1])
-        if payload.get("status") != "ready":
-            raise RuntimeError(payload.get("reason", "r_wgcna_not_ready"))
-    except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired, ValueError, IndexError, RuntimeError) as exc:
-        skip_reason = f"r_wgcna_failed:{type(exc).__name__}"
-        skip = pd.DataFrame([{"module": "none", "status": "skipped", "skip_reason": skip_reason, "n_samples": n_samples}])
-        skip.to_csv(modules, sep="\t", index=False)
-        skip.to_csv(trait, sep="\t", index=False)
-        pd.DataFrame([{"backend_id": "wgcna.blockwiseModules", "status": "skipped", "reason": skip_reason,
-                       "analysis_level": "skipped", "n_samples": n_samples}]).to_csv(status_path, sep="\t", index=False)
-        return {
-            "wgcna_module_assignments": str(modules), "wgcna_trait_associations": str(trait),
-            "wgcna_backend_status": str(status_path), "wgcna_status": "skipped", "wgcna_skip_reason": skip_reason,
-        }
-    pd.DataFrame([{"backend_id": "wgcna.blockwiseModules", "status": "ready", "reason": "",
-                   "analysis_level": "validated_backend", "softPower": payload.get("softPower"),
-                   "n_samples": n_samples, "rds_object": str(object_path)}]).to_csv(status_path, sep="\t", index=False)
-    return {
-        "wgcna_module_assignments": str(modules), "wgcna_trait_associations": str(trait),
-        "wgcna_backend_status": str(status_path), "wgcna_status": "ready",
-        "wgcna_rds": str(object_path),
-    }
+    result = run_wgcna(matrix, clinical, tables_dir, tables_dir, tables_dir, {}, {}, {})
+    return {**result["artifacts"]["tables"], "wgcna_status": result["status"],
+            "wgcna_skip_reason": result["skip_reason"]}
 
 
 def _clinical_assoc_tables(matrix: pd.DataFrame, clinical: pd.DataFrame, tables_dir: Path) -> dict[str, str]:
@@ -1485,16 +1380,17 @@ def _write_module_figures(
         path = figures_dir / "correlation_network_proxy.png"
         _plot_correlation(matrix, path, title=f"{module_name} correlation")
         paths["correlation_network_proxy"] = str(path)
-    if module_name == "methylation":
-        path = figures_dir / "beta_density.png"
-        _plot_beta_density(matrix, path)
-        paths["beta_density"] = str(path)
     return paths
 
 
 def _plot_pca(matrix: pd.DataFrame, samples: pd.DataFrame, design: dict[str, Any], path: Path, title: str) -> None:
     tokens = apply_clinical_journal_style()
-    values = matrix.T.to_numpy(dtype=float)
+    plot_matrix = matrix.dropna(how="all")
+    plot_matrix = plot_matrix.T.fillna(plot_matrix.median(axis=1)).T
+    values = plot_matrix.T.to_numpy(dtype=float)
+    if not values.size:
+        _write_placeholder_backend_figure(path, title=title, message="No observed features for PCA")
+        return
     values = values - values.mean(axis=0, keepdims=True)
     _, _, vt = np.linalg.svd(values, full_matrices=False)
     coords = values @ vt[:2].T if vt.shape[0] >= 2 else np.c_[values[:, 0], np.zeros(values.shape[0])]
@@ -1532,6 +1428,9 @@ def _plot_volcano(stats: pd.DataFrame, path: Path, title: str) -> None:
 
 
 def _plot_heatmap(matrix: pd.DataFrame, path: Path, title: str) -> None:
+    if matrix.empty or not matrix.notna().any().any():
+        _write_placeholder_backend_figure(path, title=title, message="No observed features to plot")
+        return
     tokens = apply_clinical_journal_style()
     plt.figure(figsize=(7, 5))
     sns.heatmap(matrix, cmap=continuous_cmap(tokens), yticklabels=True, cbar_kws={"label": "Value"})
@@ -1542,26 +1441,13 @@ def _plot_heatmap(matrix: pd.DataFrame, path: Path, title: str) -> None:
 
 def _plot_correlation(matrix: pd.DataFrame, path: Path, title: str) -> None:
     tokens = apply_clinical_journal_style()
-    corr = matrix.T.corr().iloc[:20, :20].fillna(0.0)
+    corr = matrix.iloc[:20].T.corr()
+    if corr.empty or not corr.notna().any().any():
+        _write_placeholder_backend_figure(path, title=title, message="No estimable correlations")
+        return
     plt.figure(figsize=(5.5, 4.8))
     sns.heatmap(corr, cmap=continuous_cmap(tokens), center=0)
     plt.title(title)
-    plt.tight_layout()
-    save_figure(path, style=tokens)
-
-
-def _plot_beta_density(matrix: pd.DataFrame, path: Path) -> None:
-    tokens = apply_clinical_journal_style()
-    plt.figure(figsize=(6, 4))
-    for column in matrix.columns:
-        values = matrix[column].clip(0, 1)
-        if float(values.std()) == 0.0:
-            plt.axvline(float(values.iloc[0]), linewidth=1, label=str(column))
-        else:
-            sns.kdeplot(values, linewidth=1, label=str(column))
-    plt.xlabel("Beta value")
-    plt.ylabel("Density")
-    plt.title("Methylation beta density")
     plt.tight_layout()
     save_figure(path, style=tokens)
 
