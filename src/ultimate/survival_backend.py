@@ -41,6 +41,9 @@ class SurvivalResult:
     n_samples: int = 0
     engine: str = ""
     figure_path: str = ""
+    tables: dict[str, str] = field(default_factory=dict)
+    figures: dict[str, str] = field(default_factory=dict)
+    diagnostics: dict[str, Any] = field(default_factory=dict)
 
     def to_manifest(self) -> dict[str, Any]:
         return {
@@ -53,6 +56,9 @@ class SurvivalResult:
             "n_samples": self.n_samples,
             "engine": self.engine,
             "figure": self.figure_path,
+            "tables": self.tables,
+            "figures": self.figures,
+            "diagnostics": self.diagnostics,
         }
 
 
@@ -63,19 +69,12 @@ def validate_survival_columns(clinical: pd.DataFrame) -> tuple[bool, str]:
     if SURVIVAL_COLUMN not in clinical.columns or EVENT_COLUMN not in clinical.columns:
         return False, f"missing_survival_columns:{SURVIVAL_COLUMN},{EVENT_COLUMN}"
     time_values = pd.to_numeric(clinical[SURVIVAL_COLUMN], errors="coerce")
-    if time_values.isna().all() or (time_values < 0).all():
+    if not (time_values.ge(0) & np.isfinite(time_values)).any():
         return False, "survival_time_not_nonnegative_numeric"
     event_values = pd.to_numeric(clinical[EVENT_COLUMN], errors="coerce")
-    if not set(event_values.dropna().unique()).issubset({0.0, 1.0}):
+    if (clinical[EVENT_COLUMN].notna() & ~event_values.isin([0, 1])).any():
         return False, "event_column_not_binary_0_1"
     return True, ""
-
-
-def _coerce_survival(clinical: pd.DataFrame) -> pd.DataFrame:
-    frame = clinical.copy()
-    frame[SURVIVAL_COLUMN] = pd.to_numeric(frame[SURVIVAL_COLUMN], errors="coerce")
-    frame[EVENT_COLUMN] = pd.to_numeric(frame[EVENT_COLUMN], errors="coerce").fillna(0.0)
-    return frame
 
 
 def _feature_groups(expression: pd.Series) -> pd.Series:
@@ -92,12 +91,23 @@ def run_survival_analysis(
     tables_dir: Path,
     label: str,
     module_name: str = "clinical_assoc",
+    options: dict[str, Any] | None = None,
 ) -> SurvivalResult:
     """Compute a real KM curve and log-rank/Cox statistics for one feature.
 
     ``expression`` is a per-sample series aligned with ``clinical`` on
     ``sample_id``; its index is used to join with the clinical table.
     """
+    if options is not None:
+        from ultimate.survival_prognosis import run_prognosis
+
+        prognosis = run_prognosis(clinical, expression, figures_dir=figures_dir, tables_dir=tables_dir,
+                                  label=label, module=module_name, options=options)
+        prognosis.result.tables = prognosis.tables
+        prognosis.result.figures = prognosis.figures
+        prognosis.result.diagnostics = prognosis.metadata
+        return prognosis.result
+
     figures_dir.mkdir(parents=True, exist_ok=True)
     tables_dir.mkdir(parents=True, exist_ok=True)
 
@@ -106,25 +116,18 @@ def run_survival_analysis(
         figure = _write_skipped_figure(figures_dir, label, reason)
         return SurvivalResult(status="skipped", reason=reason, figure_path=str(figure))
 
-    clinical_n = _coerce_survival(clinical).set_index(clinical.index)
-    sample_ids = expression.index.astype(str)
-    clinical_n = clinical_n.assign(_sample_id=clinical_n.get("sample_id", pd.Series(dtype=str)).astype(str))
-    if "sample_id" in clinical.columns:
-        clinical_n = clinical_n.set_index("sample_id")
-    else:
-        clinical_n = clinical_n.set_index(clinical_n["_sample_id"])
+    from ultimate.prognosis_statistics import survival_frame
 
-    groups = _feature_groups(expression).astype(str)
-    combined = pd.DataFrame(
-        {
-            SURVIVAL_COLUMN: clinical_n[SURVIVAL_COLUMN],
-            EVENT_COLUMN: clinical_n[EVENT_COLUMN],
-            "group": groups.reindex(clinical_n.index),
-        }
-    ).dropna(subset=[SURVIVAL_COLUMN, "group"])
+    combined = survival_frame(clinical, expression)
+    combined["group"] = _feature_groups(combined.pop("expression"))
     if combined.empty or combined["group"].nunique() < 2:
         figure = _write_skipped_figure(figures_dir, label, "insufficient_samples_for_two_groups")
         return SurvivalResult(status="skipped", reason="insufficient_samples_for_two_groups", figure_path=str(figure))
+
+    if combined[EVENT_COLUMN].sum() < 2:
+        reason = "insufficient_events"
+        return SurvivalResult(status="skipped", reason=reason,
+                              figure_path=str(_write_skipped_figure(figures_dir, label, reason)))
 
     engine = _available_engine(module_name)
     if engine == "lifelines":
@@ -149,7 +152,8 @@ def _available_engine(module_name: str) -> str:
 
 def _run_lifelines(combined: pd.DataFrame, label: str, figures_dir: Path, tables_dir: Path) -> SurvivalResult:
     import lifelines
-    from lifelines import CoxPHFitter, KaplanMeierFitter
+    from lifelines import KaplanMeierFitter
+    from ultimate.prognosis_statistics import Z95, fit_cox
     from lifelines.statistics import logrank_test
 
     durations = combined[SURVIVAL_COLUMN].to_numpy(dtype=float)
@@ -177,28 +181,12 @@ def _run_lifelines(combined: pd.DataFrame, label: str, figures_dir: Path, tables
 
     cox = combined.assign(group_high=(group == "high").astype(int))
     cox_hr = cox_hr_low = cox_hr_high = None
-    if cox["group_high"].nunique() == 2 and cox[EVENT_COLUMN].nunique() >= 1:
-        try:
-            cph = CoxPHFitter()
-            cph.fit(cox[[SURVIVAL_COLUMN, EVENT_COLUMN, "group_high"]], duration_col=SURVIVAL_COLUMN, event_col=EVENT_COLUMN)
-            with np.errstate(over="ignore", invalid="ignore"):
-                cox_hr = float(np.exp(cph.params_["group_high"]))
-                ci = cph.confidence_intervals_.loc["group_high"]
-                cox_hr_low = float(np.exp(ci.iloc[0]))
-                cox_hr_high = float(np.exp(ci.iloc[1]))
-            # A separated/small cohort can yield infinite bounds; report as None
-            # instead of leaking inf/NaN into the delivery manifest.
-            for key in ("cox_hr", "cox_hr_low", "cox_hr_high"):
-                value = locals()[key]
-                if not np.isfinite(value):
-                    if key == "cox_hr":
-                        cox_hr = None
-                    elif key == "cox_hr_low":
-                        cox_hr_low = None
-                    else:
-                        cox_hr_high = None
-        except Exception:
-            cox_hr = cox_hr_low = cox_hr_high = None
+    binary = fit_cox(cox[[SURVIVAL_COLUMN, EVENT_COLUMN, "group_high"]], "lifelines", "clinical_assoc", ph=False)
+    if binary.ready:
+        term = binary.coefficients.loc["group_high"]
+        cox_hr, cox_hr_low, cox_hr_high = map(float, np.exp(
+            [term.log_hr, term.log_hr - Z95 * term.se, term.log_hr + Z95 * term.se]
+        ))
 
     figure = _plot_km(durations, events, group, label, figures_dir, logrank_p)
 
@@ -254,6 +242,7 @@ def _run_r_survival(combined: pd.DataFrame, label: str, figures_dir: Path, table
         return SurvivalResult(status="skipped", reason=reason, figure_path=str(skipped_figure))
     return SurvivalResult(
         status="ready",
+        km_table=pd.read_csv(output_tsv, sep="\t") if output_tsv.is_file() else pd.DataFrame(),
         logrank_p=payload.get("logrank_p"),
         cox_hr=payload.get("cox_hr"),
         cox_hr_low=payload.get("cox_hr_low"),

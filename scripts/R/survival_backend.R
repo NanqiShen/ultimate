@@ -24,6 +24,38 @@ if (!requireNamespace("survival", quietly = TRUE)) {
   quit(status = 0)
 }
 
+if (identical(get_arg("--mode"), "cox")) {
+  if (!requireNamespace("jsonlite", quietly = TRUE)) {
+    cat('{"status":"skipped","reason":"dependency_missing:jsonlite"}\n')
+    quit(status = 0)
+  }
+  emit <- function(value) cat(jsonlite::toJSON(value, auto_unbox = TRUE, na = "null", digits = 16))
+  data <- read.delim(input_path, stringsAsFactors = FALSE)
+  fit <- tryCatch(
+    survival::coxph(survival::Surv(survival_time, event) ~ ., data = data, x = TRUE, ties = "efron"),
+    warning = function(w) "separation_warning",
+    error = function(e) "non_converged"
+  )
+  if (is.character(fit)) {
+    emit(list(status = "skipped", reason = fit))
+    quit(status = 0)
+  }
+  coefficients <- summary(fit)$coefficients
+  results <- data.frame(term = rownames(coefficients), log_hr = coefficients[, "coef"],
+                        se = coefficients[, "se(coef)"], p = coefficients[, "Pr(>|z|)"])
+  ph <- data.frame()
+  if (identical(get_arg("--ph"), "true")) {
+    test <- tryCatch(survival::cox.zph(fit, transform = "rank")$table, error = function(e) NULL)
+    if (!is.null(test)) {
+      ph <- data.frame(term = rownames(test), test_statistic = test[, "chisq"], p = test[, "p"],
+                       method = "cox.zph_rank")
+    }
+  }
+  emit(list(status = "ready", coefficients = results, ph = ph,
+            c_index = unname(fit$concordance["concordance"]), log_likelihood = fit$loglik[2]))
+  quit(status = 0)
+}
+
 data <- read.delim(input_path, stringsAsFactors = FALSE)
 data$time <- suppressWarnings(as.numeric(data$time))
 data$event <- suppressWarnings(as.numeric(data$event))
@@ -38,7 +70,7 @@ fit <- survfit(Surv(time, event) ~ group, data = data)
 km <- summary(fit)
 km_table <- data.frame(
   time = km$time,
-  group = rep(names(fit$strata), km$strata),
+  group = as.character(km$strata),
   surv = km$surv,
   lower = km$lower,
   upper = km$upper
@@ -49,13 +81,16 @@ lr <- tryCatch(survdiff(Surv(time, event) ~ group, data = data), error = functio
 logrank_p <- if (!is.null(lr)) 1 - pchisq(lr$chisq, df = length(lr$n) - 1) else NA_real_
 
 hr <- hr_low <- hr_high <- NA_real_
-tryCatch({
+estimate <- tryCatch({
   cx <- coxph(Surv(time, event) ~ group, data = data)
-  hr <- exp(unname(coef(cx))[1])
-  ci <- exp(unname(confint(cx))[1, ])
-  hr_low <- ci[1]
-  hr_high <- ci[2]
-}, error = function(e) NULL)
+  # Match the Python high relative to low contrast.
+  exp(-c(unname(coef(cx))[1], rev(unname(confint(cx))[1, ])))
+}, error = function(e) NULL, warning = function(w) NULL)
+if (length(estimate) == 3 && all(is.finite(estimate))) {
+  hr <- estimate[1]
+  hr_low <- estimate[2]
+  hr_high <- estimate[3]
+}
 
 png(figure_path, width = 1400, height = 1000, res = 150)
 plot(fit, xlab = "Time", ylab = "Survival probability",

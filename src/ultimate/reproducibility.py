@@ -17,6 +17,7 @@ from typing import Any
 
 import yaml
 
+from ultimate.prognosis_inputs import iter_cohort_paths, is_remote as is_remote_prognosis
 from ultimate.paths import environment_root
 from ultimate.multiomics_inputs import INPUTS_BY_MODULE, is_remote_input, public_visium_path, remote_input_key, tss_reference_path
 from ultimate.scrna_priors import PRIOR_NAMES, is_remote_prior, prior_location
@@ -278,6 +279,13 @@ def _collect_input_paths(config: dict[str, Any]) -> list[tuple[str, Any]]:
     request = config.get("analysis_request")
     if isinstance(request, str):
         rows.append(("analysis_request", request))
+    rows.extend((f"modules.publicdb.{key}", value) for key, value in iter_cohort_paths(config)
+                if not is_remote_prognosis(value))
+    single = (config.get("modules") or {}).get("single_gene") or {}
+    for key, path in (("gmt_path", single.get("gmt_path")), ("gmt", single.get("gmt")),
+                      ("enrichment.gmt_path", (single.get("enrichment") or {}).get("gmt_path"))):
+        if path and not is_remote_prognosis(path):
+            rows.append((f"modules.single_gene.{key}", path))
     for module_name, module_cfg in (config.get("modules") or {}).items():
         if not isinstance(module_cfg, dict):
             continue
@@ -309,7 +317,7 @@ def _collect_input_paths(config: dict[str, Any]) -> list[tuple[str, Any]]:
             if not any(str(value) == str(tss) for _, value in rows):
                 key = "resources.tss_reference" if (config.get("resources") or {}).get("tss_reference") else f"runtime_cache.{module_name}.tss_reference"
                 rows.append((key, tss))
-    return rows
+    return [(key, path) for key, path in rows if not is_remote_prognosis(path)]
 
 
 def _checksum_row(key: str, path: Path, *, checksum_max_bytes: int) -> dict[str, Any]:

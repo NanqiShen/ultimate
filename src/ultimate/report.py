@@ -102,6 +102,10 @@ TOP_TABLE_KEYS = (
     "liana_interactions", "communication_network", "pathway_activity", "tf_activity",
     "spatial_autocorrelation", "domain_marker_preview", "marker_peaks", "dar_peaks", "differential_peaks",
     "fragment_qc", "peak_gene_links",
+    "cox_univariate", "cox_multivariable", "cox_ph_test", "cox_covariates",
+    "time_roc_auc", "cutpoint_summary", "subgroup_cox", "survival_status",
+    "single_gene_group_comparison", "single_gene_coexpression", "single_gene_coexpression_top",
+    "multi_cohort_validation", "multi_cohort_time_roc_auc", "multi_cohort_meta_hr",
 )
 
 
@@ -180,10 +184,10 @@ def _load_module_visuals(manifest: dict[str, Any], run_dir: Path) -> dict[str, d
         figures: list[dict[str, str]] = []
         figure_paths = artifacts.get("figures") or {}
         for key, value in figure_paths.items():
-            if not value:
+            if not value or (key == "survival" and value == figure_paths.get("km_curve")):
                 continue
             path = Path(str(value))
-            if not path.exists():
+            if not path.is_file():
                 continue
             if path.suffix.lower() == ".svg" and str(key).endswith("_svg"):
                 preview = figure_paths.get(str(key)[:-4])
@@ -216,5 +220,6 @@ def _load_module_visuals(manifest: dict[str, Any], run_dir: Path) -> dict[str, d
             "figures": figures,
             "tables": tables,
             "warnings": status_pieces,
+            "prognosis": module.get("prognosis") or {},
         }
     return result

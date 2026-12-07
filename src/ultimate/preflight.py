@@ -18,6 +18,7 @@ from ultimate.backend_registry import build_backend_plan
 from ultimate.bulk import BULK_MODULES, bulk_requirement_checks
 from ultimate.constants import MODULE_SPECS
 from ultimate.handoff_check import run_handoff_check
+from ultimate.prognosis_inputs import MATRIX_KEYS, MODULES as PROGNOSIS_MODULES, cohort_path, discovery_spec, remote_prognosis_key
 from ultimate.raw_qc import MATRIX_LIKE_INPUT_TYPES, PATH_COLUMNS, RAW_CONTRACTS
 from ultimate.scepi_backend import inspect_scepi_input_contract
 
@@ -68,6 +69,9 @@ def _check_module(config: dict[str, Any], samples: pd.DataFrame, module_name: st
     spec = MODULE_SPECS[module_name]
     module_cfg = (config.get("modules") or {}).get(module_name) or {}
     input_matrix = module_cfg.get("input_matrix")
+    if module_name == "publicdb" and (discovery := discovery_spec(config, module_cfg)):
+        input_matrix = cohort_path(discovery, MATRIX_KEYS)
+    remote = remote_prognosis_key(config, module_name) if module_name in PROGNOSIS_MODULES else ""
     samplesheet = module_cfg.get("samplesheet") or (config.get("samples") or {}).get("samplesheet")
     checks = {
         "input_matrix": _path_check(input_matrix),
@@ -83,7 +87,7 @@ def _check_module(config: dict[str, Any], samples: pd.DataFrame, module_name: st
     checks["backend_plan"] = backend_plan
     if module_name == "scepi":
         checks["scepi_matrix_contract"] = inspect_scepi_input_contract(config, samples=samples)
-    warnings = []
+    warnings = [f"remote_url_not_allowed:{remote}"] if remote else []
     if checks["required_sample_columns"]:
         warnings.append("missing_required_sample_columns")
     if not checks["input_matrix"]["exists"]:
@@ -494,7 +498,9 @@ def _overall_status(
     if strict and handoff_check.get("status") == "blocked":
         return "blocked:handoff_check"
     if samples.empty:
-        return "blocked:no_samples"
+        remote_reason = next((warning for report in module_reports for warning in report["warnings"]
+                              if warning.startswith("remote_url_not_allowed:")), "")
+        return f"blocked:{remote_reason}" if remote_reason else "blocked:no_samples"
     if any(report["checks"]["required_sample_columns"] for report in module_reports):
         return "blocked:sample_schema"
     if strict and any("raw_input_paths_missing:" in warning for report in module_reports for warning in report["warnings"]):
