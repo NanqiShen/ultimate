@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+from ultimate.prognosis_inputs import (
+    CLINICAL_KEYS, COHORT_KEYS, MAIN_KEYS, MODULES as PROGNOSIS_MODULES,
+    cohort_path, cohort_specs, discovery_spec, is_remote as is_remote_prognosis, remote_prognosis_key,
+)
 from ultimate.scrna_priors import PRIOR_NAMES, is_remote_prior
 
 from ultimate.paths import (
@@ -63,7 +67,7 @@ def normalize_config(config: dict[str, Any], base_dir: Path) -> dict[str, Any]:
         if isinstance(organism_resources, dict) and organism_resources.get("gtf"):
             organism_resources["gtf"] = str(resolve_resource(base_dir, organism_resources["gtf"], root=Path(project["server_root"])))
     for key in ("msigdb", "cellchatdb", "public_cache", "celltypist_model"):
-        if resources.get(key):
+        if resources.get(key) and not (key == "msigdb" and is_remote_prognosis(resources[key])):
             resources[key] = str(resolve_resource(base_dir, resources[key], root=Path(project["server_root"])))
     for key in PRIOR_NAMES:
         value = resources.get(key)
@@ -121,9 +125,13 @@ def normalize_config(config: dict[str, Any], base_dir: Path) -> dict[str, Any]:
             "gtf",
             "tximport_rds",
             "gene_order",
+            *(MAIN_KEYS if module_name in PROGNOSIS_MODULES else ()),
             *INPUTS_BY_MODULE.get(module_name, ()),
         ):
-            if module_cfg.get(path_key) and not (module_name in INPUTS_BY_MODULE and is_remote_input(module_cfg[path_key])):
+            if module_cfg.get(path_key) and not (
+                (module_name in INPUTS_BY_MODULE and is_remote_input(module_cfg[path_key]))
+                or (module_name in PROGNOSIS_MODULES and is_remote_prognosis(module_cfg[path_key]))
+            ):
                 module_cfg[path_key] = str(resolve_path(base_dir, module_cfg[path_key]))
         validation_cfg = module_cfg.get("validation")
         if isinstance(validation_cfg, dict) and validation_cfg.get("run_dir"):
@@ -175,8 +183,19 @@ def normalize_config(config: dict[str, Any], base_dir: Path) -> dict[str, Any]:
                 "signature_matrix",
                 *INPUTS_BY_MODULE.get(module_name, ()),
             ):
-                if raw_cfg.get(path_key) and not (module_name in INPUTS_BY_MODULE and is_remote_input(raw_cfg[path_key])):
+                if raw_cfg.get(path_key) and not (
+                    (module_name in INPUTS_BY_MODULE and is_remote_input(raw_cfg[path_key]))
+                    or (module_name in PROGNOSIS_MODULES and is_remote_prognosis(raw_cfg[path_key]))
+                ):
                     raw_cfg[path_key] = str(resolve_path(base_dir, raw_cfg[path_key]))
+
+    for cohort in cohort_specs(normalized):
+        for key in COHORT_KEYS:
+            if cohort.get(key) and not is_remote_prognosis(cohort[key]):
+                cohort[key] = str(resolve_path(base_dir, cohort[key]))
+    enrichment = normalized["modules"]["single_gene"].get("enrichment") or {}
+    if enrichment.get("gmt_path") and not is_remote_prognosis(enrichment["gmt_path"]):
+        enrichment["gmt_path"] = str(resolve_path(base_dir, enrichment["gmt_path"]))
 
     samples = normalized.get("samples") or {}
     if isinstance(samples, dict) and samples.get("samplesheet"):
@@ -246,6 +265,16 @@ def load_samples(config: dict[str, Any]) -> pd.DataFrame:
         sheet = module_cfg.get("samplesheet")
         if sheet and Path(str(sheet)).exists():
             return pd.read_csv(sheet, sep=None, engine="python")
+    if enabled_modules(config) == ["publicdb"] and not remote_prognosis_key(config, "publicdb"):
+        options = config["modules"]["publicdb"]
+        discovery = discovery_spec(config, options)
+        clinical = cohort_path(discovery, CLINICAL_KEYS) if discovery else options.get("clinical_table")
+        if clinical and Path(clinical).is_file():
+            samples = pd.read_csv(clinical, sep=None, engine="python", dtype={"sample_id": str})
+            samples["cohort_id"] = (discovery or {}).get("cohort_id") or "discovery"
+            if "condition" not in samples:
+                samples["condition"] = "cohort"
+            return samples[["sample_id", "cohort_id", "condition"]] if "sample_id" in samples else pd.DataFrame()
     return pd.DataFrame()
 
 

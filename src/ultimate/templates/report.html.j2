@@ -197,6 +197,28 @@
       {% endfor %}
     </ul>
     {% set visual = (module_visuals or {}).get(module.module, {}) %}
+    {% set prognosis = visual.get("prognosis", {}) %}
+    {% if prognosis %}
+      <h3>预后分析</h3>
+      <p>分析特征 {{ prognosis.get("target", "未解析") }}。结果状态 {{ prognosis.get("status", "未记录") }}。
+      {% if prognosis.get("reason") %} 原因 {{ prognosis.get("reason") }}。{% endif %}</p>
+      {% if prognosis.get("status") == "ready" %}
+        <p>Cox 模型报告每个标准差及原始单位对应的风险比。配置的校正协变量为 {{ prognosis.get("covariates", []) | join("、") or "无" }}。
+        编码参考水平和被剔除的协变量见表。</p>
+        <p>时间依赖 ROC 使用 Kaplan–Meier 删失逆概率加权。比较各时间点前已发生事件的样本与该时间点仍在险的样本。</p>
+        {% if prognosis.get("ph_assumption_warning") %}
+          <p class="warn">部分 Schoenfeld 检验提示比例风险假设可能不成立。请结合逐项及全局结果解读风险比。</p>
+        {% else %}
+          <p>比例风险假设检验的可估计性及 p 值见 Schoenfeld 表。</p>
+        {% endif %}
+      {% endif %}
+      {% if prognosis.get("optimistic_p_warning") %}
+        <p class="warn">{{ prognosis.get("optimism_warning") }}</p>
+      {% endif %}
+      {% if prognosis.get("validation_status") %}
+        <p>跨队列验证状态 {{ prognosis.get("validation_status") }}。外部区分度使用发现队列的固定模型，队列内风险比独立估计。</p>
+      {% endif %}
+    {% endif %}
     {% if visual.get("figures") %}
       <h4>结果图表</h4>
       <div class="figure-grid">

@@ -270,3 +270,39 @@ sbatch slurm/xielab_multiomics_real.sbatch --case negative
 - `export-repro` 核对 H5AD、10x H5、H5MU、片段文件和 TSS 表的 SHA-256，也分别记录
   Visium 目录中的矩阵、坐标、缩放因子和组织图像。针对大于默认哈希上限的缓存文件增加
   `--checksum-max-mb`。输入与先验均使用本地路径。位置统计和同细胞相关性需结合独立实验解释。
+
+## 离线临床预后
+
+临床表必须含唯一的 `sample_id`，并与表达矩阵列名一致。随访使用非负 `survival_time` 和二元 `event`。表达矩阵每行一个特征，首列为 `feature_id`。同一项目的所有队列应使用一致的时间和表达单位。默认使用原始表达，可显式设置 `expression_transform: log2p1`。数值编码的类别在 `categorical_covariates` 中声明。
+
+```yaml
+modules:
+  publicdb:
+    enabled: true
+    target_feature: SYNTH_RISK
+    covariates: [age, stage, treatment]
+    reference_levels: {stage: early, treatment: control}
+    time_horizons: [12, 30, 54]
+    cohorts:
+      - {cohort_id: discovery, role: discovery, expression: discovery_expression.tsv, clinical: discovery_clinical.tsv}
+      - {cohort_id: external_a, expression: external_a_expression.tsv, clinical: external_a_clinical.tsv}
+      - {cohort_id: external_b, expression: external_b_expression.tsv, clinical: external_b_clinical.tsv}
+    raw: {enabled: false}
+```
+
+可使用 `counts` 替代 `expression`，也可在 `inputs.validation_cohorts` 中声明相同结构。配置 `signature_genes` 时可提供 `signature_weights`，省略权重时按基因标准分数等权平均。发现队列冻结表达变换、标准化、签名权重和模型系数，用于外部判别能力验证。跨队列表中外部区分度使用冻结模型，各队列独立拟合所得的 ROC 明细标记为 `apparent`。Meta-HR 汇总各队列按发现队列标准差计量的单因素 log-HR。单队列汇总标记为 `single_cohort_only`。
+
+`clinical_assoc` 可另外配置 `subgroup_variables`、`cutpoint_method` 和 `cutpoint_minprop`。默认中位数截断，`optimal` 会同步计算中位数参照，`both` 保持中位数主分析。探索性最佳阈值至少要求每组 10 个样本和 10% 样本占比。同一队列的最佳阈值检验 p 值偏乐观，应在独立队列按固定阈值验证。IPCW 病例权重使用删失生存函数左极限，预测分数并列计半分。对 `single_gene` 指定 `gene`，可用 `expression_group` 指定分组，`resources.msigdb` 应指向本地 GMT。
+
+从仓库根目录提交预后内部验收。验收脚本按固定种子生成纯合成输入。正例完成中文报告、内部验收客户包、交付检查和可复现导出。反例检查 URL 阻断、缺失及低事件数据和 R fallback。第九阶段把三个正例纳入整套回归。
+
+```bash
+for case_name in clinical_assoc single_gene publicdb negative; do
+  sbatch --account=xielab --partition=compute_pro --qos=normal \
+    slurm/xielab_prognosis.sbatch "$case_name"
+done
+sbatch --account=xielab --partition=compute_pro --qos=normal \
+  slurm/xielab_e2e_regression_suite.sbatch
+```
+
+验收摘要位于 `$ULTIMATE_RUNTIME_ROOT/validations/prognosis_<case>_<job_id>/prognosis_verification.json`。重新运行报告和输入校验可使用导出的 `rerun.sh report`。完整离线复跑使用 `rerun.sh full`，在 Slurm 内设置 `ULTIMATE_ALLOW_OVERWRITE=1`。生产级复跑仍需有效审批，`ULTIMATE_RERUN_APPROVAL` 指向绑定导出配置快照与输出目录的审批文件。

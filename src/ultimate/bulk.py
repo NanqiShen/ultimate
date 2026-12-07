@@ -36,7 +36,10 @@ from ultimate.modules.common import (
 )
 from ultimate.plot_style import apply_clinical_journal_style, continuous_cmap, save_figure
 from ultimate.rnaseq_de_backend import run_rnaseq_de_backend, rnaseq_de_backend_requested
-from ultimate.survival_backend import run_survival_analysis
+from ultimate.clinical_prognosis import feature_associations, run_clinical_prognosis
+from ultimate.prognosis_inputs import (
+    CLINICAL_KEYS, MATRIX_KEYS, MODULES as PROGNOSIS_MODULES, cohort_path, discovery_spec, remote_prognosis_key,
+)
 
 
 BULK_MODULES = {
@@ -91,6 +94,13 @@ def run_bulk_module(
 
     module_cfg = (config.get("modules") or {}).get(module_name) or {}
     working_cfg = dict(module_cfg)
+    if module_name in PROGNOSIS_MODULES:
+        remote = remote_prognosis_key(config, module_name)
+        if remote:
+            return _blocked_prognosis_manifest(module_name, remote, tables_dir, reports_dir)
+        if module_name == "publicdb" and (discovery := discovery_spec(config, working_cfg)):
+            working_cfg["input_matrix"] = cohort_path(discovery, MATRIX_KEYS)
+            working_cfg["clinical_table"] = cohort_path(discovery, CLINICAL_KEYS)
     raw_cfg = working_cfg.get("raw") if isinstance(working_cfg.get("raw"), dict) else {}
     if _is_raw_qc_disabled_matrix(working_cfg.get("input_matrix")):
         working_cfg.pop("input_matrix", None)
@@ -160,6 +170,15 @@ def run_bulk_module(
     artifacts["tables"].update(_write_module_tables(module_name, matrix, stats, samples, inputs, tables_dir, working_cfg))
     artifacts["figures"].update(_write_common_figures(module_name, matrix, stats, samples, figures_dir, design))
     artifacts["figures"].update(_write_module_figures(module_name, matrix, stats, samples, inputs, figures_dir, working_cfg, inputs.clinical))
+    prognosis = {}
+    if module_name in PROGNOSIS_MODULES:
+        prognosis_matrix = inputs.matrix if inputs.source != "demo_generated_matrix" else matrix
+        clinical_tables, clinical_figures, prognosis = run_clinical_prognosis(
+            module_name, prognosis_matrix, stats, inputs.clinical, samples, config, working_cfg,
+            output_dir, tables_dir, figures_dir, str(level_fields.get("analysis_level") or "smoke_backend"),
+        )
+        artifacts["tables"].update(clinical_tables)
+        artifacts["figures"].update(clinical_figures)
     artifacts["objects"].update(_write_bulk_objects(module_name, matrix, stats, inputs, objects_dir))
     backend_execution: list[dict[str, Any]] = []
     rnaseq_de_result: dict[str, Any] | None = None
@@ -278,6 +297,11 @@ def run_bulk_module(
 
     module_status = "complete_python_bulk_backend"
     skip_reasons: list[str] = []
+    if prognosis.get("status") == "skipped":
+        skip_reasons.append(str(prognosis.get("reason") or "survival_not_ready"))
+        if module_name == "single_gene" and prognosis.get("reason", "").startswith(("target_gene_not_found", "target_gene_ambiguous")):
+            module_status = "skipped"
+            level_fields.update(delivery_allowed=False, validation_evidence_allowed=False, non_delivery_reason=skip_reasons[-1])
     if rnaseq_de_result is not None and rnaseq_de_result.get("status") != "ready":
         module_status = f"partial:rnaseq_de_backend_{rnaseq_de_result.get('status')}"
         skip_reasons.append(str(rnaseq_de_result.get("skip_reason") or "rnaseq_de_backend_not_ready"))
@@ -331,7 +355,7 @@ def run_bulk_module(
             "r_entrypoint": module_cfg.get("r_entrypoint", f"scripts/R/{module_name}.R"),
             "status": "python_bulk_backend_complete_r_optional",
         },
-        "input_matrix": module_cfg.get("input_matrix") or inputs.source,
+        "input_matrix": working_cfg.get("input_matrix") or inputs.source,
         "input_source": inputs.source,
         "input_checksum": inputs.ingestion_evidence.get("input_sha256", ""),
         "input_checksums": inputs.ingestion_evidence.get("files", {}),
@@ -347,6 +371,9 @@ def run_bulk_module(
         "warnings": list(inputs.warnings),
         "skip_reasons": skip_reasons,
     }
+    if prognosis:
+        module_manifest["prognosis"] = prognosis
+        module_manifest["survival_status"] = prognosis["status"]
     if module_name == "publicdb":
         module_manifest["restricted_resources"] = {
             "CIBERSORT": "requires user-provided licensed signature/script; open signature-score fallback is used",
@@ -357,6 +384,23 @@ def run_bulk_module(
     manifest_path.write_text(json.dumps(module_manifest, indent=2, ensure_ascii=False), encoding="utf-8")
     write_module_report_bundle(module_manifest, reports_dir)
     return module_manifest
+
+
+def _blocked_prognosis_manifest(module_name: str, key: str, tables_dir: Path, reports_dir: Path) -> dict:
+    reason = f"remote_url_not_allowed:{key}"
+    status_path = tables_dir / "survival_status.tsv"
+    pd.DataFrame([{"status": "blocked", "reason": reason}]).to_csv(status_path, sep="\t", index=False)
+    path = tables_dir / "module_manifest.json"
+    manifest = dict(
+        module=module_name, title_cn=MODULE_SPECS[module_name].title_cn, status="blocked",
+        analysis_level="smoke_backend", delivery_allowed=False, validation_evidence_allowed=False,
+        non_delivery_reason=reason, skip_reasons=[reason], warnings=[], manifest_path=str(path),
+        artifacts={"tables": {"survival_status": str(status_path)}, "figures": {}, "objects": {}, "reports": {}},
+        prognosis={"status": "blocked", "reason": reason},
+    )
+    manifest["artifacts"]["reports"].update(write_module_report_bundle(manifest, reports_dir))
+    path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+    return manifest
 
 
 def bulk_requirement_checks(module_name: str) -> dict[str, bool]:
@@ -436,7 +480,7 @@ def _load_bulk_inputs(module_name: str, module_cfg: dict[str, Any], samples: pd.
     )
     ingestion_evidence: dict[str, Any] = {}
     if matrix_path is not None:
-        matrix = _read_matrix(matrix_path)
+        matrix = _read_matrix(matrix_path, fill_missing=module_name not in PROGNOSIS_MODULES)
         source = str(matrix_path)
         raw_p = Path(matrix_path).resolve()
         raw_features = int(matrix.shape[0])
@@ -477,12 +521,13 @@ def _load_bulk_inputs(module_name: str, module_cfg: dict[str, Any], samples: pd.
 
     clinical_path = _first_existing_path(module_cfg.get("clinical_table"), (module_cfg.get("raw") or {}).get("clinical_table"))
     if clinical_path is not None:
-        clinical = pd.read_csv(clinical_path, sep=None, engine="python")
+        clinical = pd.read_csv(clinical_path, sep=None, engine="python", dtype={"sample_id": str})
     else:
-        clinical = _clinical_from_samples(samples, matrix)
-        if module_name in {"publicdb", "single_gene", "clinical_assoc"}:
+        clinical = _clinical_from_samples(samples, matrix) if module_name not in PROGNOSIS_MODULES else samples.copy()
+        if module_name in PROGNOSIS_MODULES:
             warnings.append("clinical_table_missing_sample_metadata_used")
-    matrix = _align_matrix_to_samples(matrix, samples)
+    if module_name not in PROGNOSIS_MODULES:
+        matrix = _align_matrix_to_samples(matrix, samples)
     return BulkInputs(matrix=matrix, clinical=clinical, source=source, warnings=tuple(warnings), ingestion_evidence=ingestion_evidence)
 
 
@@ -510,7 +555,7 @@ def _is_raw_qc_disabled_matrix(value: Any) -> bool:
     return {"status", "note"}.issubset(head.columns) and "raw_qc_disabled" in set(head["status"].astype(str))
 
 
-def _read_matrix(path: Path) -> pd.DataFrame:
+def _read_matrix(path: Path, *, fill_missing: bool = True) -> pd.DataFrame:
     frame = pd.read_csv(path, sep=None, engine="python")
     if "feature_id" in frame.columns:
         frame = frame.set_index("feature_id")
@@ -518,7 +563,7 @@ def _read_matrix(path: Path) -> pd.DataFrame:
         frame = frame.set_index(frame.columns[0])
     numeric = frame.apply(pd.to_numeric, errors="coerce")
     numeric.index = numeric.index.astype(str)
-    return numeric.fillna(0.0)
+    return numeric.fillna(0.0) if fill_missing else numeric
 
 
 def _demo_matrix(module_name: str, samples: pd.DataFrame) -> pd.DataFrame:
@@ -573,7 +618,7 @@ def _align_matrix_to_samples(matrix: pd.DataFrame, samples: pd.DataFrame) -> pd.
 
 
 def _normalize_matrix(module_name: str, matrix: pd.DataFrame) -> pd.DataFrame:
-    numeric = matrix.apply(pd.to_numeric, errors="coerce").fillna(0.0)
+    numeric = matrix.apply(pd.to_numeric, errors="coerce").replace([np.inf, -np.inf], np.nan).fillna(0.0)
     if module_name == "rnaseq":
         lib_sizes = numeric.sum(axis=0).replace(0, np.nan)
         cpm = numeric.divide(lib_sizes, axis=1) * 1_000_000
@@ -693,14 +738,8 @@ def _write_module_tables(
         return _methylation_tables(matrix, stats, tables_dir)
     if module_name == "proteomics":
         return _proteomics_tables(matrix, stats, tables_dir)
-    if module_name == "publicdb":
-        return _publicdb_tables(matrix, stats, inputs.clinical, tables_dir)
     if module_name == "wgcna":
         return _wgcna_tables(matrix, inputs.clinical, tables_dir)
-    if module_name == "single_gene":
-        return _single_gene_tables(matrix, stats, inputs.clinical, tables_dir, module_cfg)
-    if module_name == "clinical_assoc":
-        return _clinical_assoc_tables(matrix, inputs.clinical, tables_dir)
     return {}
 
 
@@ -1290,16 +1329,6 @@ def _merge_backend_artifacts(artifacts: dict[str, dict[str, str]], backend_artif
             artifacts.setdefault(section, {}).update({str(key): str(value) for key, value in values.items()})
 
 
-def _publicdb_tables(matrix: pd.DataFrame, stats: pd.DataFrame, clinical: pd.DataFrame, tables_dir: Path) -> dict[str, str]:
-    merged = tables_dir / "expression_clinical_manifest.tsv"
-    survival = tables_dir / "survival_proxy.tsv"
-    pd.DataFrame({"sample_id": matrix.columns.astype(str), "matrix_column": matrix.columns.astype(str)}).merge(
-        clinical, on="sample_id", how="left"
-    ).to_csv(merged, sep="\t", index=False)
-    _survival_proxy(matrix, clinical, stats.iloc[0]["feature_id"]).to_csv(survival, sep="\t", index=False)
-    return {"expression_clinical_manifest": str(merged), "survival_proxy": str(survival)}
-
-
 def _wgcna_tables(matrix: pd.DataFrame, clinical: pd.DataFrame, tables_dir: Path) -> dict[str, str]:
     """Real WGCNA co-expression modules, or an explicit skipped record.
 
@@ -1376,58 +1405,9 @@ def _wgcna_tables(matrix: pd.DataFrame, clinical: pd.DataFrame, tables_dir: Path
     }
 
 
-def _single_gene_tables(
-    matrix: pd.DataFrame,
-    stats: pd.DataFrame,
-    clinical: pd.DataFrame,
-    tables_dir: Path,
-    module_cfg: dict[str, Any],
-) -> dict[str, str]:
-    gene = str(module_cfg.get("gene") or "TP53")
-    if gene not in matrix.index:
-        gene = str(matrix.index[0])
-    expr = matrix.loc[gene]
-    summary = tables_dir / "single_gene_summary.tsv"
-    survival = tables_dir / "single_gene_survival_proxy.tsv"
-    pd.DataFrame(
-        {
-            "sample_id": expr.index.astype(str),
-            "gene": gene,
-            "expression": expr.to_numpy(),
-            "group": np.where(expr >= expr.median(), "high", "low"),
-        }
-    ).to_csv(summary, sep="\t", index=False)
-    _survival_proxy(matrix.loc[[gene]], clinical, gene).to_csv(survival, sep="\t", index=False)
-    return {"single_gene_summary": str(summary), "single_gene_survival_proxy": str(survival)}
-
-
 def _clinical_assoc_tables(matrix: pd.DataFrame, clinical: pd.DataFrame, tables_dir: Path) -> dict[str, str]:
     assoc = tables_dir / "clinical_feature_associations.tsv"
-    numeric_clinical = _numeric_clinical_by_sample(clinical)
-    if matrix.shape[0] == 0 or not matrix.columns.size:
-        pd.DataFrame([{"feature_id": "", "clinical_variable": "none", "correlation": 0.0, "n_samples": 0}]).to_csv(assoc, sep="\t", index=False)
-        return {"clinical_feature_associations": str(assoc)}
-    sample_ids = matrix.columns.astype(str)
-    rows = []
-    for feature_id, values in matrix.iterrows():
-        series = pd.Series(values.to_numpy(dtype=float), index=sample_ids)
-        for column in numeric_clinical.columns:
-            # Align on sample_id, never on position: clinical tables are frequently
-            # ordered differently from matrix columns and may miss samples.
-            aligned = numeric_clinical[column].reindex(sample_ids)
-            pair = pd.DataFrame({"feature": series, "clinical": aligned.astype(float)}).dropna()
-            if pair.shape[0] >= 3 and np.nanstd(pair["clinical"].to_numpy()) > 0 and np.nanstd(pair["feature"].to_numpy()) > 0:
-                rows.append(
-                    {
-                        "feature_id": feature_id,
-                        "clinical_variable": column,
-                        "correlation": _safe_corr(pair["feature"].to_numpy(), pair["clinical"].to_numpy()),
-                        "n_samples": int(pair.shape[0]),
-                    }
-                )
-    if not rows:
-        rows = [{"feature_id": str(matrix.index[0]), "clinical_variable": "none", "correlation": 0.0, "n_samples": 0}]
-    pd.DataFrame(rows).to_csv(assoc, sep="\t", index=False)
+    feature_associations(matrix, clinical).to_csv(assoc, sep="\t", index=False)
     return {"clinical_feature_associations": str(assoc)}
 
 
@@ -1444,18 +1424,6 @@ def _numeric_clinical_by_sample(clinical: pd.DataFrame) -> pd.DataFrame:
         # A duplicated id would make reindex raise; keep the first record.
         return frame[~frame.index.duplicated(keep="first")]
     return numeric
-
-
-def _survival_proxy(matrix: pd.DataFrame, clinical: pd.DataFrame, feature_id: str) -> pd.DataFrame:
-    values = matrix.loc[feature_id]
-    groups = pd.Series(np.where(values >= values.median(), "high", "low"), index=values.index, name="risk_group")
-    frame = pd.DataFrame({"sample_id": values.index.astype(str), "expression": values.to_numpy(), "risk_group": groups.to_numpy()})
-    merged = frame.merge(clinical, on="sample_id", how="left")
-    return (
-        merged.groupby("risk_group", dropna=False)
-        .agg(n=("sample_id", "size"), median_expression=("expression", "median"), median_survival_time=("survival_time", "median"), event_rate=("event", "mean"))
-        .reset_index()
-    )
 
 
 def _run_local_enrichment(
@@ -1517,20 +1485,6 @@ def _write_module_figures(
         path = figures_dir / "correlation_network_proxy.png"
         _plot_correlation(matrix, path, title=f"{module_name} correlation")
         paths["correlation_network_proxy"] = str(path)
-    if module_name in {"publicdb", "single_gene", "clinical_assoc"}:
-        # Real Kaplan-Meier analysis from the clinical table; no fixed curve.
-        feature = str(stats.iloc[0]["feature_id"]) if len(stats) else str(matrix.index[0])
-        expr = matrix.loc[feature] if feature in matrix.index else matrix.iloc[0]
-        survival = run_survival_analysis(
-            clinical if clinical is not None else pd.DataFrame(),
-            expr,
-            figures_dir=figures_dir,
-            tables_dir=figures_dir.parent / "tables" / module_name,
-            label=feature,
-            module_name=module_name,
-        )
-        paths["survival"] = survival.figure_path
-        paths["survival_status"] = survival.status
     if module_name == "methylation":
         path = figures_dir / "beta_density.png"
         _plot_beta_density(matrix, path)

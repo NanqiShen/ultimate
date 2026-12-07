@@ -26,6 +26,7 @@
 #   6. Salmon quant -> tximport -> DESeq2_tximport -> fgsea
 #   7. CopyKAT + inferCNV -> heatmap and fractional-count rejection
 #   8. Visium H&E, ATAC fragments QC, and paired Multiome cis linkage
+#   9. Synthetic clinical prognosis, single-gene reporting and independent cohort validation
 #
 # Raw FASTQ/data under /dshare/xielab/rawdata is strictly read-only; nothing here
 # ever writes there, and no proxy or network download is configured.
@@ -255,9 +256,9 @@ PROT_SHEET="${ULTIMATE_E2E_PROTEOMICS_SAMPLESHEET:-$PROT_DIR/samplesheet.tsv}"
 if [[ ! -f "$PROT_SHEET" && -f "$(dirname -- "$PROT_MATRIX")/samplesheet.tsv" ]]; then
   PROT_SHEET="$(dirname -- "$PROT_MATRIX")/samplesheet.tsv"
 fi
-CLIN_TABLE="${ULTIMATE_E2E_CLINICAL:-$WORK/synthetic_survival.tsv}"
-if [[ -z "${ULTIMATE_E2E_CLINICAL:-}" ]]; then
-  "$PY" - "$CLIN_TABLE" <<'PYGEN'
+# Stage 4 is also restricted to generated non-patient follow-up.
+CLIN_TABLE="$WORK/synthetic_survival.tsv"
+"$PY" - "$CLIN_TABLE" <<'PYGEN'
 import csv
 import random
 import sys
@@ -269,7 +270,6 @@ with open(sys.argv[1], "w", newline="") as stream:
     for i in range(80):
         writer.writerow([f"synthetic_{i:03}", rng.randrange(1, 1000), int(rng.random() < 0.7)])
 PYGEN
-fi
 if [[ -n "$PROT_MATRIX" && -f "$PROT_MATRIX" && -f "$PROT_SHEET" ]]; then
   cat > "$PROT_DIR/config/project.yaml" <<YAML
 project:
@@ -389,6 +389,17 @@ for module in spatial scatac multiome; do
   fi
 done
 
+# ---------------------------------------------------------------- stage 9
+for module in clinical_assoc single_gene publicdb; do
+  stage="09_$module"
+  if "$PY" "$PROJECT_ROOT/scripts/xielab_prognosis.py" "$WORK/$stage" \
+      --case "$module" > "$LOGS/$stage.log" 2>&1; then
+    record "$stage" ready "$LOGS/$stage.log" "synthetic_benchmark"
+  else
+    record "$stage" failed "$LOGS/$stage.log" "prognosis or delivery verification failed"
+  fi
+done
+
 "$PY" - "$RESULTS" "$REPORT" "$E2E_DIR" <<'PY'
 import sys
 from datetime import datetime, timezone
@@ -427,7 +438,7 @@ PY
 echo "[xielab_e2e] done. Report: $REPORT"
 
 # Strict exit contract (M6):
-#   This eight-stage suite is an *auxiliary* regression. It fails whenever any
+#   This nine-stage suite is an *auxiliary* regression. It fails whenever any
 #   stage is not `ready`: a skipped or blocked stage means the evidence the suite
 #   claims to produce was never actually produced, so exiting 0 would report a
 #   false pass. Set ULTIMATE_E2E_ALLOW_SKIP=1 only for a deliberate dry run.

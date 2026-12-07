@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from ultimate.prognosis_inputs import MODULES as PROGNOSIS_MODULES, remote_prognosis_key
 from ultimate.approval_gate import load_production_approval
 from ultimate.config import dump_yaml, enabled_modules, load_analysis_request, load_config, load_samples, output_dir
 from ultimate.manifest_schema import build_delivery_gate
@@ -84,13 +85,17 @@ def _run_pipeline(
             },
         )
         with trace_stage(trace, "raw_qc", module=module_name):
-            raw_manifest = run_raw_qc(
-                module_name=module_name,
-                config=config,
-                output_dir=out_dir,
-                samples=samples,
-            )
-            _attach_raw_handoff(config, module_name, raw_manifest)
+            remote = remote_prognosis_key(config, module_name) if module_name in PROGNOSIS_MODULES else ""
+            if remote:
+                raw_manifest = {"status": "blocked", "reason": f"remote_url_not_allowed:{remote}"}
+            else:
+                raw_manifest = run_raw_qc(
+                    module_name=module_name,
+                    config=config,
+                    output_dir=out_dir,
+                    samples=samples,
+                )
+                _attach_raw_handoff(config, module_name, raw_manifest)
         with trace_stage(trace, "module", module=module_name):
             module_manifest = run_module(
                 module_name=module_name,
