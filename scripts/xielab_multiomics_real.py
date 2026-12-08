@@ -117,15 +117,15 @@ def verify_customer_package(package: Path, table: str, figures: tuple[str, ...])
     print(f"Scanned {checked} package text files; internal path matches: 0")
 
 
-def run_case(out: Path, case: str, *, allow_fixture: bool = False) -> None:
+def run_case(out: Path, case: str, *, allow_fixture: bool = False, fixture_only: bool = False) -> None:
     checkout = Path(__file__).resolve().parents[1]
     public = cache_root() / "public_data"
     organism, inputs = CACHE_CASES[case]
     settings = {key: str(public / value) for key, value in inputs.items()}
-    real = all(Path(value).is_file() for value in settings.values())
+    real = not fixture_only and all(Path(value).is_file() for value in settings.values())
     print("validation_input=public_cache" if real else "validation_input=synthetic_fixture", flush=True)
     if not real:
-        if not allow_fixture:
+        if not (allow_fixture or fixture_only):
             raise FileNotFoundError(f"offline_{case}_cache_missing")
         settings = fixture(out / "fixture")[case]
     setting = {
@@ -137,7 +137,7 @@ def run_case(out: Path, case: str, *, allow_fixture: bool = False) -> None:
     run = out / "smoke_run"
     project = {"name": f"内部演练 {case}", "organism": organism}
     if not real:
-        project.update(output_dir=str(run), run_mode="interactive")
+        project.update(output_dir=str(run), run_mode="interactive", dataset_type="synthetic_benchmark")
     report = {"embed_images": True}
     if case == "spatial":
         report["figure_format"] = "svg"
@@ -243,13 +243,14 @@ def main() -> None:
     parser.add_argument("output", type=Path)
     parser.add_argument("--case", choices=(*CACHE_CASES, "negative"), required=True)
     parser.add_argument("--allow-fixture", action="store_true")
+    parser.add_argument("--fixture-only", action="store_true")
     args = parser.parse_args()
     out = args.output.resolve()
     out.mkdir(parents=True, exist_ok=False)
     if args.case == "negative":
         run_negative(out)
     else:
-        run_case(out, args.case, allow_fixture=args.allow_fixture)
+        run_case(out, args.case, allow_fixture=args.allow_fixture, fixture_only=args.fixture_only)
 
 
 if __name__ == "__main__":

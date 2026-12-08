@@ -19,6 +19,7 @@ from ultimate.bulk import BULK_MODULES, bulk_requirement_checks
 from ultimate.constants import MODULE_SPECS
 from ultimate.handoff_check import run_handoff_check
 from ultimate.prognosis_inputs import MATRIX_KEYS, MODULES as PROGNOSIS_MODULES, cohort_path, discovery_spec, remote_prognosis_key
+from ultimate.nonrna_inputs import remote_nonrna_key
 from ultimate.raw_qc import MATRIX_LIKE_INPUT_TYPES, PATH_COLUMNS, RAW_CONTRACTS
 from ultimate.scepi_backend import inspect_scepi_input_contract
 
@@ -71,7 +72,8 @@ def _check_module(config: dict[str, Any], samples: pd.DataFrame, module_name: st
     input_matrix = module_cfg.get("input_matrix")
     if module_name == "publicdb" and (discovery := discovery_spec(config, module_cfg)):
         input_matrix = cohort_path(discovery, MATRIX_KEYS)
-    remote = remote_prognosis_key(config, module_name) if module_name in PROGNOSIS_MODULES else ""
+    nonrna_remote = remote_nonrna_key(config, module_name)
+    remote = nonrna_remote or (remote_prognosis_key(config, module_name) if module_name in PROGNOSIS_MODULES else "")
     samplesheet = module_cfg.get("samplesheet") or (config.get("samples") or {}).get("samplesheet")
     checks = {
         "input_matrix": _path_check(input_matrix),
@@ -82,8 +84,10 @@ def _check_module(config: dict[str, Any], samples: pd.DataFrame, module_name: st
         "python_packages": bulk_requirement_checks(module_name) if module_name in BULK_MODULES else {},
     }
     backend_plan = build_backend_plan(module_name, config)
-    raw_report = _raw_preflight(module_cfg, samples, module_name)
+    raw_report = _raw_preflight({} if nonrna_remote else module_cfg, samples, module_name)
     checks["raw"] = raw_report
+    if module_name == "methylation":
+        checks["probe_annotation"] = _path_check(module_cfg.get("probe_annotation"))
     checks["backend_plan"] = backend_plan
     if module_name == "scepi":
         checks["scepi_matrix_contract"] = inspect_scepi_input_contract(config, samples=samples)
@@ -121,7 +125,7 @@ def _check_module(config: dict[str, Any], samples: pd.DataFrame, module_name: st
         "backend_plan": backend_plan,
         "checks": checks,
         "warnings": warnings,
-        "status": "ready_with_warnings" if warnings else "ready",
+        "status": f"blocked:remote_url_not_allowed:{nonrna_remote}" if nonrna_remote else ("ready_with_warnings" if warnings else "ready"),
     }
 
 
@@ -489,6 +493,9 @@ def _overall_status(
     *,
     strict: bool = False,
 ) -> str:
+    for report in module_reports:
+        if report["status"].startswith("blocked:remote_url_not_allowed:"):
+            return report["status"]
     if output_check["status"].startswith("blocked"):
         return output_check["status"]
     if strict and str(job_layout.get("status", "")).startswith("blocked"):

@@ -200,7 +200,6 @@ def _write_project_config(*, output_dir: Path, prepared: dict[str, Any]) -> Path
             "condition_column": "condition",
             "control": "control",
             "case": "treated",
-            "batch_column": "batch",
             "comparisons": ["treated_vs_control"],
         },
         "resources": {"human": {"genome": "GRCh38", "orgdb": "org.Hs.eg.db"}},

@@ -113,12 +113,15 @@ ULTIMATE_ROOT=/dshare/xielab/analysisdata/TFC/shennq/ultimate \
   slurm/xielab_e2e_regression_suite.sbatch
 ```
 
-套件在 `$ULTIMATE_RUNTIME_ROOT/validations/xielab_e2e_<timestamp>/` 下串联 doctor → bulk RNA-seq → scRNA → 蛋白/生存 → validation-index/audit-production → Salmon/tximport/DESeq2_tximport → CopyKAT/inferCNV 与整数门禁反例，并输出中文报告 `xielab_e2e_report.md`。
+九阶段套件在 `$ULTIMATE_RUNTIME_ROOT/validations/xielab_e2e_<timestamp>/` 下运行
+doctor、Bulk RNA-seq、scRNA、非转录组 Bulk 和生存分析、验证索引与审计、Salmon/tximport、
+CopyKAT/inferCNV、空间与染色质多组学，以及离线预后。分析矩阵均采用合成基准。
+结果见 `stage_results.tsv` 和中文报告 `xielab_e2e_report.md`。
 
 判定规则（M6 起为严格契约）：
 - 任一阶段不是 `ready`（含 `failed` / `blocked` / `skipped`）→ 套件**退出非 0**。
   仅在刻意演练时可用 `ULTIMATE_E2E_ALLOW_SKIP=1` 临时放行。
-- 该七阶段套件只是**辅助回归**，M6 的最终判据是独立严格验收器：
+- M6 的独立上游验收使用以下命令：
 
 ```bash
 ultimate check-upstream-acceptance \
@@ -306,3 +309,34 @@ sbatch --account=xielab --partition=compute_pro --qos=normal \
 ```
 
 验收摘要位于 `$ULTIMATE_RUNTIME_ROOT/validations/prognosis_<case>_<job_id>/prognosis_verification.json`。重新运行报告和输入校验可使用导出的 `rerun.sh report`。完整离线复跑使用 `rerun.sh full`，在 Slurm 内设置 `ULTIMATE_ALLOW_OVERWRITE=1`。生产级复跑仍需有效审批，`ULTIMATE_RERUN_APPROVAL` 指向绑定导出配置快照与输出目录的审批文件。
+
+
+## 方向 3C 非转录组 Bulk 验收
+
+从代码检出目录提交四个作业。脚本使用已有 `ultimate-core` 与 `ultimate-bio-r`，
+在计算节点生成固定种子的 `synthetic_benchmark` 矩阵、样本表、真值、本地 GMT 和探针注释。
+
+```bash
+for case_name in proteomics methylation wgcna negative; do
+  sbatch slurm/xielab_nonrna_bulk.sbatch "$case_name"
+done
+```
+
+每个作业在 `$ULTIMATE_RUNTIME_ROOT/validations/nonrna_<case>_<job_id>/` 记录日志与
+`verification.json`。正例用 `publication` 预设和经过内部验收审批的 `production_backend`
+执行，从 R 后端结果核对真值，再检查中文 HTML、客户包、交付门禁、内嵌 PNG 和输入 SHA-256。
+WGCNA 还使用 `rerun.sh full` 复跑，并对比模块、性状、Hub 和富集结果表。
+反例作业覆盖远程路径、越界 beta、注释缺失、样本或重复数不足、共线及无审批门禁。
+
+- `modules.proteomics` 可设置 `input_scale: intensity` 或 `log2`、`zero_as_missing`、
+  `normalization: median_center|quantile|none` 和 `imputation: none|minprob|knn`。
+  `batch_column`、`covariates` 和 `block_column` 分别指定批次、校正协变量和重复测量的配对 ID。
+  查阅 `proteomics_design_covariates.tsv`、`method_summary.tsv` 和填补敏感性表。
+- `modules.methylation.probe_annotation` 使用本地 TSV，必填 `probe_id`、`chr`、`pos`，
+  可选 `gene`、`relation_to_island`、`feature_group`。轻微越界值只有在明确设置
+  `out_of_range_policy: filter` 后才作为缺测过滤。默认 DMR 相邻间距上限 1,000 bp，
+  至少 3 个探针。缺有效注释时保留 DMP，DMR 表记录跳过原因。
+- `modules.wgcna.trait_columns` 指定性状列。`trait_levels` 可为有序性状指定从低到高的类别。
+  二分类参考组与正类写入 `wgcna_trait_encoding.tsv`。至少需要 15 个有效样本。
+- `resources.msigdb` 指向本地 GMT。矩阵、样本表、探针注释和 GMT 的 HTTP、HTTPS、FTP、
+  S3、GS 路径会在预检阶段阻断。跑完整回归使用本地参考资源与已存在的环境。

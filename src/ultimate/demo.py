@@ -178,10 +178,14 @@ def _raw_placeholder(module_name: str, column: str, sample_id: str) -> str:
 
 
 def _write_demo_matrix(path: Path, module_name: str) -> None:
-    rng = np.random.default_rng(abs(hash(module_name)) % 2**32)
+    rng = np.random.default_rng(42)
     features = _features_for(module_name)
-    values = rng.normal(loc=7.0, scale=1.0, size=(len(features), 4))
-    values[:8, 2:] += 1.4
+    if module_name == "methylation":
+        values = rng.beta(2.0, 3.0, size=(len(features), 4))
+        values[:8, 2:] += (1 - values[:8, 2:]) * 0.3
+    else:
+        values = rng.normal(loc=7.0, scale=1.0, size=(len(features), 4))
+        values[:8, 2:] += 1.4
     frame = pd.DataFrame(values, columns=["CTRL_1", "CTRL_2", "TRT_1", "TRT_2"])
     frame.insert(0, "feature_id", features)
     path.parent.mkdir(parents=True, exist_ok=True)

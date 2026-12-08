@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from ultimate.nonrna_inputs import MODULES as NONRNA_MODULES, PATH_KEYS as NONRNA_PATH_KEYS
+
 from ultimate.prognosis_inputs import (
     CLINICAL_KEYS, COHORT_KEYS, MAIN_KEYS, MODULES as PROGNOSIS_MODULES,
     cohort_path, cohort_specs, discovery_spec, is_remote as is_remote_prognosis, remote_prognosis_key,
@@ -126,11 +128,12 @@ def normalize_config(config: dict[str, Any], base_dir: Path) -> dict[str, Any]:
             "tximport_rds",
             "gene_order",
             *(MAIN_KEYS if module_name in PROGNOSIS_MODULES else ()),
+            *(NONRNA_PATH_KEYS if module_name in NONRNA_MODULES else ()),
             *INPUTS_BY_MODULE.get(module_name, ()),
         ):
             if module_cfg.get(path_key) and not (
                 (module_name in INPUTS_BY_MODULE and is_remote_input(module_cfg[path_key]))
-                or (module_name in PROGNOSIS_MODULES and is_remote_prognosis(module_cfg[path_key]))
+                or (module_name in (PROGNOSIS_MODULES | NONRNA_MODULES) and is_remote_prognosis(module_cfg[path_key]))
             ):
                 module_cfg[path_key] = str(resolve_path(base_dir, module_cfg[path_key]))
         validation_cfg = module_cfg.get("validation")
@@ -185,9 +188,14 @@ def normalize_config(config: dict[str, Any], base_dir: Path) -> dict[str, Any]:
             ):
                 if raw_cfg.get(path_key) and not (
                     (module_name in INPUTS_BY_MODULE and is_remote_input(raw_cfg[path_key]))
-                    or (module_name in PROGNOSIS_MODULES and is_remote_prognosis(raw_cfg[path_key]))
+                    or (module_name in (PROGNOSIS_MODULES | NONRNA_MODULES) and is_remote_prognosis(raw_cfg[path_key]))
                 ):
                     raw_cfg[path_key] = str(resolve_path(base_dir, raw_cfg[path_key]))
+
+        if module_name in NONRNA_MODULES:
+            enrichment = module_cfg.get("enrichment") or {}
+            if enrichment.get("gmt_path") and not is_remote_prognosis(enrichment["gmt_path"]):
+                enrichment["gmt_path"] = str(resolve_path(base_dir, enrichment["gmt_path"]))
 
     for cohort in cohort_specs(normalized):
         for key in COHORT_KEYS:
@@ -198,7 +206,7 @@ def normalize_config(config: dict[str, Any], base_dir: Path) -> dict[str, Any]:
         enrichment["gmt_path"] = str(resolve_path(base_dir, enrichment["gmt_path"]))
 
     samples = normalized.get("samples") or {}
-    if isinstance(samples, dict) and samples.get("samplesheet"):
+    if isinstance(samples, dict) and samples.get("samplesheet") and not is_remote_prognosis(samples["samplesheet"]):
         samples["samplesheet"] = str(resolve_path(base_dir, samples["samplesheet"]))
     return normalized
 
@@ -255,7 +263,9 @@ def dump_yaml(data: dict[str, Any], path: Path) -> Path:
 def load_samples(config: dict[str, Any]) -> pd.DataFrame:
     samples = config.get("samples") or {}
     if isinstance(samples, dict) and samples.get("samplesheet"):
-        return pd.read_csv(samples["samplesheet"], sep=None, engine="python")
+        if is_remote_prognosis(samples["samplesheet"]):
+            return pd.DataFrame()
+        return pd.read_csv(samples["samplesheet"], sep=None, engine="python", dtype={"sample_id": str})
     if isinstance(samples, dict) and isinstance(samples.get("items"), list):
         return pd.DataFrame(samples["items"])
     if isinstance(samples, list):

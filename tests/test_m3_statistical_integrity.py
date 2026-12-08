@@ -423,7 +423,8 @@ def test_r_limma_scripts_use_dynamic_condition_column():
     """Custom --condition-column must actually drive grouping in both R scripts."""
     r_dir = REPO_ROOT / "scripts" / "R"
     for name in ("proteomics_limma_backend.R", "methylation_dmp_limma.R"):
-        text = (r_dir / name).read_text(encoding="utf-8")
-        assert "samples[[condition]]" in text, name
-        assert "samples$condition" not in text, name
-        assert 'condition %in% colnames(samples)' in text, name
+        assert 'source(file.path(dirname(entrypoint), "nonrna_limma.R"))' in (r_dir / name).read_text(encoding="utf-8")
+    text = (r_dir / "nonrna_limma.R").read_text(encoding="utf-8")
+    assert "samples[[condition]]" in text
+    assert "samples$condition" not in text
+    assert "condition %in% colnames(samples)" in text
